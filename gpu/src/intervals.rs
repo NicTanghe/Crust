@@ -8,7 +8,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const W: u32 = 641;
 const H: u32 = 361;
 const COUNT: u32 = W * H;
-const RANGES: [(f32, f32); 4] = [(0., 12.), (3., 7.), (6., 12.), (3., 4.)];
+const RANGES: [(f32, f32); 4] = [(0., 12.), (3., 7.), (7., 12.), (3., 4.)];
 
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 #[repr(C)]
@@ -23,6 +23,7 @@ struct Triangle {
 struct Hit {
     face: u32,
     t: f32,
+    normal: Vec3,
 }
 
 // Only this fixture: static world-space triangles and one display colour per face.
@@ -100,7 +101,18 @@ mod trace {
                     face = j as u32;
                 }
             }
-            *hit = Hit { face, t: ray.t_max };
+            // Preserve the USD winding, including back-facing normals.
+            let normal = if face == u32::MAX {
+                Vec3::ZERO
+            } else {
+                let tri = triangles[face as usize];
+                tri.ab.cross(tri.ac).normalize()
+            };
+            *hit = Hit {
+                face,
+                t: ray.t_max,
+                normal,
+            };
         }
     }
 }
@@ -134,7 +146,10 @@ pub fn run(preview: bool) -> Result<()> {
         let result = if center.face == u32::MAX {
             "miss".into()
         } else {
-            format!("face {} at t = {:.2}", center.face, center.t)
+            format!(
+                "face {} at t = {:.2} | normal ({:.2}, {:.2}, {:.2})",
+                center.face, center.t, center.normal.x, center.normal.y, center.normal.z
+            )
         };
         let title = format!(
             "{} | [{}, {}) | centre: {}",
@@ -155,7 +170,22 @@ pub fn run(preview: bool) -> Result<()> {
                 .iter()
                 .map(|h| palette.get(h.face as usize).copied().unwrap_or(background))
                 .collect();
-            frames.push((title, pixels));
+            let normals = hits
+                .iter()
+                .map(|h| {
+                    if h.face == u32::MAX {
+                        return background;
+                    }
+                    let n = h.normal;
+                    Rgba {
+                        r: 0.5 * (n.x + 1.),
+                        g: 0.5 * (n.y + 1.),
+                        b: 0.5 * (n.z + 1.),
+                        a: 1.,
+                    }
+                })
+                .collect();
+            frames.push((title, [pixels, normals]));
         }
     }
     if preview {
@@ -169,12 +199,21 @@ fn usd_intervals_select_expected_surfaces() -> Result<()> {
     let (images, _) = render()?;
     let ray = Ray::new(Vec3::ZERO, -Vec3::Z, 0.0, f32::INFINITY);
     assert_eq!(ray.at(5.0), Vec3::new(0.0, 0.0, -5.0));
+    // Analytic normals of the three planes in intervals.usda.
+    let normals = [
+        Vec3::new(-0.24253562, 0., 0.9701425),
+        Vec3::new(0., 0.4472136, 0.8944272),
+        Vec3::Z,
+    ];
     for (face, distance) in [2.0, 5.0, 8.0].into_iter().enumerate() {
         let center = images[face][COUNT as usize / 2];
         assert_eq!(center.face, face as u32);
+        assert!((center.normal - normals[face]).length() < 1e-6);
+        assert_eq!(images[face][0].normal, Vec3::ZERO);
         assert!((center.t - distance).abs() < 1e-5);
         assert_eq!(images[face][0].face, u32::MAX);
     }
+    assert!(images[2].iter().all(|h| h.face == 2 || h.face == u32::MAX));
     assert!(images[3].iter().all(|hit| hit.face == u32::MAX));
     Ok(())
 }

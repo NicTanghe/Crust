@@ -1,4 +1,4 @@
-use super::{HEIGHT, Rgba, WIDTH};
+use super::Rgba;
 use minifb::{Key, Scale, Window, WindowOptions};
 
 // The gradient is opaque linear RGB. Encode only the display copy as sRGB.
@@ -19,9 +19,9 @@ fn encode(colors: &[Rgba]) -> Vec<u32> {
         .collect()
 }
 
-pub fn show(colors: &[Rgba]) -> Result<(), minifb::Error> {
+pub fn show(colors: &[Rgba], width: usize, height: usize) -> Result<(), minifb::Error> {
     let pixels = encode(colors);
-    let (width, height) = (WIDTH as usize, HEIGHT as usize);
+
     let mut window = Window::new(
         &format!("Crust GPU | {width} x {height} | Esc to close"),
         width,
@@ -39,21 +39,23 @@ pub fn show(colors: &[Rgba]) -> Result<(), minifb::Error> {
 }
 
 pub fn show_intervals(
-    frames: Vec<(String, Vec<Rgba>)>,
+    frames: Vec<(String, [Vec<Rgba>; 2])>,
     width: usize,
     height: usize,
 ) -> Result<(), minifb::Error> {
     let frames: Vec<_> = frames
         .into_iter()
-        .map(|(title, colors)| {
-            (
-                format!("Crust GPU | keys 1-4 | {title} | Esc to close"),
-                encode(&colors),
-            )
-        })
+        .map(|(title, colors)| (title, colors.map(|view| encode(&view))))
         .collect();
+    let title = |frame: usize, view: usize| {
+        let mode = ["USD colour", "World normals"][view];
+        format!(
+            "Crust GPU | {mode} | N toggle | 1-4 interval | {} | Esc close",
+            frames[frame].0
+        )
+    };
     let mut window = Window::new(
-        &frames[0].0,
+        &title(0, 0),
         width,
         height,
         WindowOptions {
@@ -63,17 +65,100 @@ pub fn show_intervals(
     )?;
     window.set_target_fps(30);
     let mut current = 0;
+    let mut view = 0;
     while window.is_open() && !window.is_key_down(Key::Escape) {
+        if window.is_key_pressed(Key::N, minifb::KeyRepeat::No) {
+            view = 1 - view;
+            window.set_title(&title(current, view));
+        }
         for (i, key) in [Key::Key1, Key::Key2, Key::Key3, Key::Key4]
             .into_iter()
             .enumerate()
         {
             if window.is_key_down(key) && current != i {
                 current = i;
-                window.set_title(&frames[i].0);
+                window.set_title(&title(i, view));
             }
         }
-        window.update_with_buffer(&frames[current].1, width, height)?;
+        window.update_with_buffer(&frames[current].1[view], width, height)?;
     }
     Ok(())
+}
+
+fn tone_map(p: crate::vec3::Vec3) -> u32 {
+    let channel = |v: f32| srgb8(v / (1. + v));
+    channel(p.x) << 16 | channel(p.y) << 8 | channel(p.z)
+}
+
+pub fn save_cornell(
+    colors: impl Iterator<Item = crate::vec3::Vec3>,
+    size: u32,
+    path: &str,
+) -> crate::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut png = png::Encoder::new(std::io::BufWriter::new(file), size, size);
+    png.set_color(png::ColorType::Rgb);
+    png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = png.write_header()?;
+    let bytes: Vec<_> = colors
+        .map(tone_map)
+        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, p as u8])
+        .collect();
+    writer.write_image_data(&bytes)?;
+    writer.finish()?;
+    println!("Saved {path}");
+    Ok(())
+}
+
+pub struct CornellWindow {
+    window: Window,
+    size: usize,
+    pixels: Vec<u32>,
+    pub direct: bool,
+}
+
+impl CornellWindow {
+    pub fn new(size: u32) -> crate::Result<Self> {
+        let size = size as usize;
+        let mut window = Window::new(
+            "Crust GPU | Cornell | Starting…",
+            size,
+            size,
+            WindowOptions {
+                resize: true,
+                scale_mode: minifb::ScaleMode::AspectRatioStretch,
+                ..Default::default()
+            },
+        )?;
+        window.set_target_fps(60);
+        Ok(Self {
+            window,
+            size,
+            pixels: Vec::with_capacity(size * size),
+            direct: false,
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        colors: impl Iterator<Item = crate::vec3::Vec3>,
+        samples: u64,
+    ) -> crate::Result<bool> {
+        self.pixels.clear();
+        self.pixels.extend(colors.map(tone_map));
+        let mode = if self.direct {
+            "Direct only"
+        } else {
+            "Diffuse"
+        };
+        self.window.set_title(&format!(
+            "Crust GPU | Cornell | {samples} spp | {mode} | D toggle | Esc close"
+        ));
+        self.window
+            .update_with_buffer(&self.pixels, self.size, self.size)?;
+        if self.window.is_key_pressed(Key::D, minifb::KeyRepeat::No) {
+            self.direct = !self.direct;
+        }
+        Ok(self.window.is_open() && !self.window.is_key_down(Key::Escape))
+    }
 }

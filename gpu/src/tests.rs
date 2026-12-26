@@ -1,31 +1,7 @@
-use super::*;
-
-#[test]
-fn gradient_matches_reference() -> Result<(), Box<dyn std::error::Error>> {
-    let Gradient { colors, coords } = render_gradient()?;
-    assert_eq!(colors.len(), PIXEL_COUNT as usize);
-    assert_eq!(coords.len(), PIXEL_COUNT as usize);
-
-    // Visit rows independently of the kernel's linear thread indexing.
-    // The final nine pixels exercise the partially occupied fourth block.
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let i = (y * WIDTH + x) as usize;
-            assert_eq!(coords[i], PixelCoord { x, y }, "pixel {i}");
-            let pixel = colors[i];
-            let red = f64::from(x) / f64::from(WIDTH - 1);
-            let green = f64::from(y) / f64::from(HEIGHT - 1);
-            assert!(
-                (f64::from(pixel.r) - red).abs() <= 1e-6
-                    && (f64::from(pixel.g) - green).abs() <= 1e-6
-                    && pixel.b == 0.25
-                    && pixel.a == 1.0,
-                "pixel {i} ({x}, {y}): expected ({red}, {green}, 0.25, 1.0), got {pixel:?}"
-            );
-        }
-    }
-    Ok(())
-}
+use crate::BLOCK_SIZE;
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
+use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
+use cuda_host::cuda_module;
 
 use crate::vec3::Vec3;
 
