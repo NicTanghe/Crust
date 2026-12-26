@@ -1,3 +1,12 @@
+mod intervals;
+mod preview;
+
+pub mod ray;
+pub mod vec3;
+
+#[cfg(test)]
+mod tests;
+
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
@@ -54,12 +63,12 @@ mod kernels {
         let index = idx.get() as u32;
 
         if let Some(color) = colors.get_mut(idx) {
-            let x = index % WIDTH; // TODO: column from index
-            let y = index / WIDTH; // TODO: row from index
+            let x = index % WIDTH;
+            let y = index / WIDTH;
 
             *color = Rgba {
-                r: x as f32 / (WIDTH - 1) as f32,  // TODO: normalize x
-                g: y as f32 / (HEIGHT - 1) as f32, // TODO: normalize y
+                r: x as f32 / (WIDTH - 1) as f32,
+                g: y as f32 / (HEIGHT - 1) as f32,
                 b: 0.25,
                 a: 1.0,
             };
@@ -71,34 +80,50 @@ mod kernels {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+struct Gradient {
+    colors: Vec<Rgba>,
+    coords: Vec<PixelCoord>,
+}
+
+fn render_gradient() -> Result<Gradient, Box<dyn std::error::Error>> {
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
 
-    const N: usize = 1024;
-    let a_host: Vec<f32> = (0..N).map(|i| i as f32).collect();
-    let b_host: Vec<f32> = (0..N).map(|i| (i * 2) as f32).collect();
+    let mut colors = DeviceBuffer::<Rgba>::zeroed(&stream, PIXEL_COUNT as usize)?;
 
-    let a_dev = DeviceBuffer::from_host(&stream, &a_host)?;
-    let b_dev = DeviceBuffer::from_host(&stream, &b_host)?;
-    let mut c_dev = DeviceBuffer::<f32>::zeroed(&stream, N)?;
+    let mut coords = DeviceBuffer::<PixelCoord>::zeroed(&stream, PIXEL_COUNT as usize)?;
 
-    // SAFETY: this package owns the embedded device bundle produced for the
-    // kernels module above.
+    let grid_size = PIXEL_COUNT.div_ceil(BLOCK_SIZE);
+
+    let config = LaunchConfig1D::new(grid_size, BLOCK_SIZE, 0);
+
+    // SAFETY: this package owns the embedded device bundle
+    // produced for the kernels module above.
     let module = unsafe { kernels::load(&ctx)? };
-    let prepared = module.prepare_vecadd(LaunchConfig1D::new((N as u32).div_ceil(256), 256, 0))?;
-    module.vecadd(&stream, &prepared, &a_dev, &b_dev, &mut c_dev)?;
 
-    let c_host = c_dev.to_host_vec(&stream)?;
-    let errors = (0..N)
-        .filter(|&i| (c_host[i] - (a_host[i] + b_host[i])).abs() > 1e-5)
-        .count();
+    let prepared = module.prepare_gradient(config)?;
 
-    if errors == 0 {
-        println!("PASSED: all {} elements correct", N);
-    } else {
-        eprintln!("FAILED: {} errors", errors);
-        std::process::exit(1);
+    module.gradient(&stream, &prepared, &mut colors, &mut coords)?;
+
+    Ok(Gradient {
+        colors: colors.to_host_vec(&stream)?,
+        coords: coords.to_host_vec(&stream)?,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().any(|arg| arg == "--intervals") {
+        return intervals::run(std::env::args_os().any(|arg| arg == "--preview"));
     }
+    let Gradient { colors, coords } = render_gradient()?;
+
+    for i in [0, 36, 388, 740, 776] {
+        println!("Pixel {}: {:?} -> {:?}", i, coords[i], colors[i]);
+    }
+
+    if std::env::args_os().any(|arg| arg == "--preview") {
+        preview::show(&colors)?;
+    }
+
     Ok(())
 }
