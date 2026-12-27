@@ -36,8 +36,12 @@ pub struct Pinhole {
 pub struct Surface {
     pub geometry_id: u32,
     pub albedo: [f32; 3],
-    /// None for diffuse, Some(0) for a perfect mirror.
-    pub metal_roughness: Option<f32>,
+    pub diffuse_roughness: f32,
+    /// None for matte, Some(0) for a smooth interface.
+    pub specular_roughness: Option<f32>,
+    pub dielectric_ior: Option<f32>,
+    pub metal_tint: [f32; 3],
+    pub transmissive: bool,
     pub shape: Shape,
 }
 
@@ -176,8 +180,15 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
                     key,
                     "inputs:baseColor"
                         | "inputs:baseWeight"
+                        | "inputs:baseDiffuseRoughness"
                         | "inputs:diffuseColor"
                         | "inputs:specularWeight"
+                        | "inputs:specularIor"
+                        | "inputs:specularColor"
+                        | "inputs:transmissionWeight"
+                        | "inputs:coatWeight"
+                        | "inputs:coatIor"
+                        | "inputs:coatRoughness"
                         | "inputs:baseMetalness"
                         | "inputs:specularRoughness"
                 ) {
@@ -271,22 +282,46 @@ pub(super) fn capture(
             .material(id)
             .as_openpbr()
             .ok_or_else(|| format!("Geometry {id}: expected constant material"))?;
-        let metal = m.base_metalness == 1.
+        let dielectric =
+            m.base_metalness == 0. && m.specular_ior.is_finite() && m.specular_ior >= 1.;
+        let specular = (m.base_metalness == 1. || dielectric)
             && m.specular_weight == 1.
             && m.specular_roughness_anisotropy == 0.
             && (0.0..=1.0).contains(&m.specular_roughness);
         let diffuse = m.base_metalness == 0. && m.specular_weight == 0.;
-        if !(metal || diffuse)
-            || m.transmission_weight != 0.
+        let glass = specular && dielectric && m.transmission_weight == 1.;
+        let coat = diffuse
+            && m.coat_weight == 1.
+            && m.coat_ior.is_finite()
+            && m.coat_ior >= 1.
+            && (0.0..=1.0).contains(&m.coat_roughness);
+        if m.coat_weight != 0. && !coat {
+            return Err(format!(
+                "Geometry {id}: clearcoat requires coatWeight=1 over a matte base (specularWeight=0)"
+            ));
+        }
+        if m.transmission_weight != 0. && !glass {
+            return Err(format!(
+                "Geometry {id}: transmission requires transmissionWeight=1 on a dielectric with specularWeight=1"
+            ));
+        }
+        if m.base_metalness != 1. && m.specular_color.to_array() != [1.; 3] {
+            return Err(format!(
+                "Geometry {id}: specularColor tint is supported on metals only"
+            ));
+        }
+        if !(0.0..=1.0).contains(&m.base_diffuse_roughness) {
+            return Err(format!("Geometry {id}: baseDiffuseRoughness must be in [0,1]"));
+        }
+        if !(specular || diffuse)
             || m.subsurface_weight != 0.
-            || m.coat_weight != 0.
             || m.fuzz_weight != 0.
             || m.geometry_opacity != 1.
             || m.emission_luminance != 0.
             || m.base_color_ptex.is_some()
         {
             return Err(format!(
-                "Geometry {id}: expected opaque diffuse or isotropic metal (baseMetalness=1, specularWeight=1, specularRoughness in [0,1])"
+                "Geometry {id}: expected matte, isotropic metal or dielectric (baseMetalness 0 or 1, specularWeight 1, dielectric specularIor >= 1)"
             ));
         }
         let shape = match geom {
@@ -308,7 +343,19 @@ pub(super) fn capture(
         };
         surfaces.push(Surface {
             geometry_id: id,
-            metal_roughness: metal.then_some(m.specular_roughness),
+            diffuse_roughness: m.base_diffuse_roughness,
+            specular_roughness: if coat {
+                Some(m.coat_roughness)
+            } else {
+                specular.then_some(m.specular_roughness)
+            },
+            dielectric_ior: if coat {
+                Some(m.coat_ior)
+            } else {
+                (specular && dielectric).then_some(m.specular_ior)
+            },
+            metal_tint: m.specular_color.to_array(),
+            transmissive: glass,
             albedo: (m.base_weight * m.base_color).to_array(),
             shape,
         });

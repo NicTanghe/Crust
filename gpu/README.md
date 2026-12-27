@@ -9,6 +9,19 @@ light transport to image output, before starting any spectral rendering work.
 Use RGB directly for materials and lighting. Defer spectral abstractions and
 mode selection until the RGB renderer is working.
 
+| Feature | Status |
+|---|---|
+| GGX roughness and microfacets, bounded and spherical-cap VNDF sampling | Implemented |
+| F82 metal and exact dielectric Fresnel | Implemented |
+| Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
+| EON rough diffuse and CLTC sampling | Implemented |
+| GGX multiple-scattering energy compensation | Implemented for opaque reflections |
+| Multiple scattering inside rough glass | Planned |
+| Material system | Partial OpenPBR support |
+| AOVs | Beauty and direct light available. Additional passes planned |
+| Spectral rendering | After RGB validation |
+| Dispersion from wavelength-dependent refractive indices | Planned for the spectral renderer |
+
 ## Setup
 
 ```bash
@@ -41,7 +54,7 @@ the scene before the top-level CPU BVH build. The [GPU adapter](src/scene.rs)
 packs that data into flat buffers. No sample-specific prim names are required.
 
 The initial subset covers static, non-instanced triangle meshes with flat
-normals, analytic spheres, opaque diffuse and isotropic metal materials, one light
+normals, analytic spheres, matte, isotropic metal, clearcoat and dielectric materials, one light
 (round SphereLight, RectLight or DomeLight), a perspective pinhole camera and linear Rec.709.
 The GPU traverses the same bounding volume hierarchy for camera, bounce and
 shadow rays. Shadow rays stop at the first blocker before the sampled light.
@@ -73,8 +86,8 @@ a finite render and 1–32 surface bounces.
 the existing guided Cornell scene. Its large sphere is a perfect mirror
 and its small sphere stays diffuse. On a `crust:openpbr` shader set
 `inputs:baseMetalness = 1`, `inputs:specularWeight = 1` and
-`inputs:specularRoughness = 0`. Base colour times base weight tints the
-reflection. This is an idealized metal with constant reflectance. Mixed materials, Fresnel and transmission are unsupported.
+`inputs:specularRoughness = 0`. Base colour times base weight sets the
+normal-incidence RGB reflectance. OpenPBR F82-tint approaches white at grazing angles.
 
 At a mirror the renderer follows one reflected direction. A light hit on
 that path contributes its emission, including when the mirror used the
@@ -91,16 +104,85 @@ cargo oxide run -- -i ../samples/cornellbox_roughness.usda --vndf cap --preview
 The spheres use OpenPBR specular roughness 0, 0.35 and 0.8 from left to right.
 Zero keeps the mirror path. Positive values use GGX alpha = roughness².
 The [sampler](src/renderer/ggx.rs) uses [bounded VNDF](https://gpuopen.com/download/Bounded_VNDF_Sampling_for_the_Smith-GGX_BRDF.pdf)
-for opaque metal reflections by default. The optional `--vndf cap` selects
+for rough opaque reflections by default. The optional `--vndf cap` selects
 [full spherical caps](https://arxiv.org/abs/2306.05044) for comparison.
-Both target the same height-correlated, single-scattering Smith–GGX model.
-Metal paths sample the BRDF alone, so small emitters can remain noisy.
-Multiple scattering and energy compensation are pending.
+Both sample the same height-correlated Smith–GGX reflection lobe.
+Specular paths sample the BRDF alone, so small emitters can remain noisy.
 
-Future glass paths must sample the full cap before choosing reflection or
+Rough glass paths sample the full cap before choosing reflection or
 transmission. Current normals are geometric. Revisit [backfacing shading
 normals](https://gpuopen.com/download/Unbiased_VNDF_Sampling_for_Backfacing_Shading_Normals.pdf)
 when adding normal maps.
+
+## Multiple-scattering compensation
+
+```sh
+cargo oxide run -- -i ../samples/cornellbox_compensation.usda --preview
+```
+
+The left sphere is rough diffuse, the center is metal and the right is an
+opaque dielectric. All active roughness values are one.
+
+- Set `inputs:baseDiffuseRoughness` to a value in (0, 1] for [EON](src/renderer/eon.rs).
+  Zero retains Lambertian shading. The GPU uses the exact Fujii directional
+  integral and the [authors' CLTC and uniform mixture](https://github.com/portsmouth/EON-diffuse)
+  for indirect paths. Direct lighting evaluates the same BRDF.
+- For opaque metals, dielectric specular and clearcoat, [Turquin scaling](src/renderer/compensation.rs)
+  multiplies each Fresnel channel by `1 + F * (1-E)/E`. Here E is the
+  directional albedo for unit reflectance. The correction reuses the sampled
+  GGX direction. It is approximate and view-dependent, so strict reciprocity
+  is lost. Glass retains single scattering for both reflection and refraction.
+- The [offline fit](tools/fit_ggx.py) adapts the [Sforza and Pellacini approach](https://github.com/dsforza96/energy-preservation)
+  to height-correlated Smith masking. It fits the missing-to-retained energy
+  ratio with a degree-four rational function of roughness and a transformed
+  view cosine. The renderer uses 29 coefficients, with no texture lookup.
+  On the script's 40 by 40 validation grid the maximum absolute error in
+  compensated white reflectance was 0.00293 or less. This is a sampled
+  estimate for the white GGX lobe, not an error bound on complete materials.
+
+## Fresnel reflection
+
+```sh
+cargo oxide run -- -i ../samples/cornellbox_fresnel.usda --preview
+```
+
+All three spheres have the same blue base. The left sphere is matte.
+The middle and right spheres have a dielectric interface with IOR 1.5
+and roughness 0 and 0.4 respectively. Use `inputs:baseMetalness = 0`,
+`inputs:specularWeight = 1` and `inputs:specularIor = 1.5` for this interface.
+
+The [Fresnel functions](src/renderer/fresnel.rs) use the angle to the sampled
+facet for GGX reflection. Dielectrics use exact unpolarized Fresnel from air.
+The diffuse base uses an approximate layer with entry and exit attenuation
+at the geometric normal. Each bounce samples one lobe with probability
+correction. Fractional metalness, fractional specular weight
+and internal scattering between layers are unsupported.
+
+### Metal, glass and clearcoat
+
+```sh
+cargo oxide run -- -i ../samples/cornellbox_interfaces.usda --preview
+```
+
+The left metal uses the [OpenPBR F82-tint model](https://blog.selfshadow.com/publications/s2025-shading-course/openpbr/s2025_pbs_openpbr_notes_v1.3.pdf#page=37).
+The host precomputes the RGB correction coefficient from base reflectance and
+`inputs:specularColor`. The GPU evaluates the correction at the sampled facet.
+At cosine 1/7 the tint multiplies the Schlick value. A white tint recovers
+ordinary Schlick, so author a nonwhite tint when a grazing dip is desired.
+
+The center sphere uses `inputs:transmissionWeight = 1` on a dielectric with
+`inputs:specularIor = 1.5`. For water use 1.333. The [glass implementation](src/renderer/ggx.rs)
+uses [radiance-mode refraction](https://www.pbr-book.org/4ed/Reflection_Models/Dielectric_BSDF),
+including total internal reflection. Use closed surfaces with outward normals
+in air. Nested media, absorption and dispersion are unsupported. Direct shadow
+rays still treat glass as a blocker. Refracted illumination relies on sampled
+paths and can be noisy.
+
+The right sphere uses a single untinted clearcoat over a matte base.
+Set `inputs:specularWeight = 0`, `inputs:coatWeight = 1`, `inputs:coatIor = 1.6`
+and `inputs:coatRoughness = 0.15`. The coat uses the same exact dielectric
+interface and approximate diffuse attenuation as the opaque dielectric.
+Additional stacked lobes and partial coating are unsupported.
 
 ## BVH construction and traversal
 

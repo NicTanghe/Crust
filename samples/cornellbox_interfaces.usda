@@ -1,0 +1,44 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    subLayers = [@cornellbox_roughness.usda@]
+    doc = "F82 metal, clear glass and a clearcoat over matte blue, from left to right."
+)
+over "World"
+{
+    over "Materials"
+    {
+        over "mirror"
+        {
+            over "Surface"
+            {
+                color3f inputs:baseColor = (0.90, 0.55, 0.25)
+                color3f inputs:specularColor = (0.94, 0.82, 0.68)
+                float inputs:specularRoughness = 0.18
+            }
+        }
+        over "polished"
+        {
+            over "Surface"
+            {
+                float inputs:baseMetalness = 0
+                float inputs:specularIor = 1.5
+                float inputs:specularRoughness = 0
+                float inputs:transmissionWeight = 1
+            }
+        }
+        over "rough"
+        {
+            over "Surface"
+            {
+                color3f inputs:baseColor = (0.025, 0.095, 0.26)
+                float inputs:baseMetalness = 0
+                float inputs:specularWeight = 0
+                float inputs:coatWeight = 1
+                float inputs:coatIor = 1.6
+                float inputs:coatRoughness = 0.15
+            }
+        }
+    }
+}

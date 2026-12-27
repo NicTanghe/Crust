@@ -1,5 +1,7 @@
 //! GPU RGB transport over a resolved Crust scene.
 mod bvh;
+mod compensation;
+mod eon;
 use crate::{BLOCK_SIZE, Result, ray::Ray, vec3::Vec3};
 pub(crate) use bvh::Builder;
 use bvh::{Block, Node};
@@ -7,6 +9,7 @@ use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
 
+pub(crate) mod fresnel;
 mod ggx;
 mod transport;
 #[cfg(test)]
@@ -317,6 +320,10 @@ mod tests {
             radius: 0.,
             material: Material {
                 color: Vec3::ZERO,
+                ior: 0.,
+                f82: Vec3::ZERO,
+                transmissive: 0,
+                diffuse_roughness: 0.,
                 alpha: -1.,
             },
         };
@@ -388,6 +395,10 @@ mod reflection_tests {
         s.emission = Vec3::new(4., 2., 1.);
         let material = Material {
             color: Vec3::new(0.25, 0.5, 0.75),
+            ior: 0.,
+            f82: Vec3::ZERO,
+            transmissive: 0,
+            diffuse_roughness: 0.,
             alpha: 0.,
         };
         let plane = Surface {
@@ -442,7 +453,7 @@ mod reflection_tests {
     }
 
     #[test]
-    fn cuda_white_furnace_for_rough_metal() -> Result<()> {
+    fn cuda_white_furnace_for_rough_metal_and_diffuse() -> Result<()> {
         let (mut s, objects, _) =
             crate::scene::load(std::path::Path::new("../samples/cornellbox_roughness.usda"))?;
         for roughness in [0_f32, 0.35, 0.8] {
@@ -461,6 +472,10 @@ mod reflection_tests {
             radius: 0.,
             material: Material {
                 color: white,
+                ior: 0.,
+                f82: Vec3::ZERO,
+                transmissive: 0,
+                diffuse_roughness: 0.,
                 alpha: 1.,
             },
         };
@@ -481,14 +496,153 @@ mod reflection_tests {
         for bounded in [0, 1] {
             s.bounded = bounded;
             render_frames(s, &[plane], &[white], Builder::Msah, false, |sums, n| {
-                // Normal incidence, alpha=1, F=1: integral of z/(1+z) over [0,1].
+                // Compensation restores the missing energy (single scattering gives 1-ln 2).
                 let mean = sums.iter().map(|p| p.r).sum::<f64>() / (sums.len() as f64 * n as f64);
-                assert!(
-                    (mean - (1. - std::f64::consts::LN_2)).abs() < 0.004,
-                    "{bounded}: {mean}"
-                );
+                assert!((mean - 1.).abs() < 0.008, "{bounded}: {mean}");
                 Ok(false)
             })?;
+        }
+        let (_, objects, _) = crate::scene::load(std::path::Path::new(
+            "../samples/cornellbox_compensation.usda",
+        ))?;
+        let matte = objects
+            .iter()
+            .find(|o| o.radius > 0. && o.material.alpha < 0.)
+            .unwrap();
+        assert_eq!(matte.material.diffuse_roughness, 1.);
+        let diffuse = Surface {
+            material: Material {
+                color: white,
+                ..matte.material
+            },
+            ..plane
+        };
+        render_frames(s, &[diffuse], &[white], Builder::Msah, false, |sums, n| {
+            let mean = sums.iter().map(|p| p.r).sum::<f64>() / (sums.len() as f64 * n as f64);
+            assert!((mean - 1.).abs() < 0.005, "EON: {mean}");
+            Ok(false)
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_dielectric_reflects_more_at_grazing_angles() -> Result<()> {
+        let (mut s, objects, _) =
+            crate::scene::load(std::path::Path::new("../samples/cornellbox_fresnel.usda"))?;
+        let smooth = objects
+            .iter()
+            .find(|o| o.radius > 0. && o.material.alpha == 0.)
+            .unwrap();
+        assert_eq!(smooth.material.ior, 1.5);
+        assert!(
+            objects
+                .iter()
+                .any(|o| o.material.ior == 1.5 && (o.material.alpha - 0.16).abs() < 1e-6)
+        );
+        // A black base isolates the interface reflection under a uniform white dome.
+        let plane = Surface {
+            a: Vec3::new(-32., -32., -2.),
+            b: Vec3::new(32., -32., -2.),
+            c: Vec3::new(0., 32., -2.),
+            radius: 0.,
+            material: Material {
+                color: Vec3::ZERO,
+                ..smooth.material
+            },
+        };
+        s.width = 64;
+        s.height = 64;
+        s.samples = 32;
+        s.depth = 1;
+        s.eye = Vec3::ZERO;
+        s.horizontal = Vec3::ZERO;
+        s.vertical = Vec3::ZERO;
+        s.near = 0.01;
+        s.far = 20.;
+        s.emission = Vec3::new(1., 1., 1.);
+        s.sky_width = 1;
+        s.sky_height = 1;
+        for (cosine, expected) in [(1_f32, 0.04), (0.5, 0.08918671), (0.2, 0.338894)] {
+            s.forward = Vec3::new((1. - cosine * cosine).sqrt(), 0., -cosine);
+            s.lower_left = s.forward;
+            render_frames(
+                s,
+                &[plane],
+                &[s.emission],
+                Builder::Msah,
+                false,
+                |sums, n| {
+                    let mean =
+                        sums.iter().map(|p| p.r).sum::<f64>() / (sums.len() as f64 * n as f64);
+                    assert!((mean - expected).abs() < 0.005, "{cosine}: {mean}");
+                    Ok(false)
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_f82_matches_cpu_at_multiple_angles() -> Result<()> {
+        let (mut s, objects, _) = crate::scene::load(std::path::Path::new(
+            "../samples/cornellbox_interfaces.usda",
+        ))?;
+        let metal = objects
+            .iter()
+            .find(|o| o.radius > 0. && o.material.ior == 0.)
+            .unwrap()
+            .material;
+        assert!(
+            objects
+                .iter()
+                .any(|o| o.material.transmissive == 1 && o.material.ior == 1.5)
+        );
+        assert!(objects.iter().any(|o| o.material.transmissive == 0
+            && o.material.ior == 1.6
+            && (o.material.alpha - 0.0225).abs() < 1e-6));
+        // A smooth plane isolates F(view·normal) from GGX sampling.
+        let plane = Surface {
+            a: Vec3::new(-128., -128., -2.),
+            b: Vec3::new(128., -128., -2.),
+            c: Vec3::new(0., 128., -2.),
+            radius: 0.,
+            material: Material { alpha: 0., ..metal },
+        };
+        s.width = 1;
+        s.height = 1;
+        s.samples = 1;
+        s.depth = 1;
+        s.eye = Vec3::ZERO;
+        s.horizontal = Vec3::ZERO;
+        s.vertical = Vec3::ZERO;
+        s.near = 0.01;
+        s.far = 100.;
+        s.emission = Vec3::new(1., 1., 1.);
+        s.sky_width = 1;
+        s.sky_height = 1;
+        // Reference values from crust-core material/brdf.rs fresnel_f82_tint,
+        // with F0=(0.9,0.55,0.25), tint=(0.94,0.82,0.68).
+        for (c, expected) in [
+            (1_f32, Vec3::new(0.9, 0.55, 0.25)),
+            (0.5, Vec3::new(0.8952955, 0.5452423, 0.24709289)),
+            (0.25, Vec3::new(0.87913907, 0.5496001, 0.2779377)),
+            (1. / 7., Vec3::new(0.8894904, 0.6217232, 0.4059589)),
+            (0.04, Vec3::new(0.9501589, 0.8414916, 0.75594765)),
+        ] {
+            s.forward = Vec3::new((1. - c * c).sqrt(), 0., -c);
+            s.lower_left = s.forward;
+            render_frames(
+                s,
+                &[plane],
+                &[s.emission],
+                Builder::Msah,
+                false,
+                |sums, n| {
+                    let rgb = sums[0].average(n, false);
+                    assert!((rgb - expected).length() < 2e-6, "{c}: {rgb:?}");
+                    Ok(false)
+                },
+            )?;
         }
         Ok(())
     }

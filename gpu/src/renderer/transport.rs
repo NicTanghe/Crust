@@ -1,5 +1,5 @@
 //! RGB light transport for CUDA Oxide.
-use super::World;
+use super::{World, compensation, eon, fresnel};
 use crate::{ray::Ray, vec3::Vec3};
 
 #[repr(C)]
@@ -8,6 +8,11 @@ pub(crate) struct Material {
     pub color: Vec3,
     /// Negative for diffuse, zero for mirror, otherwise GGX roughness squared.
     pub alpha: f32,
+    /// Air-to-dielectric IOR, zero for matte and metal.
+    pub ior: f32,
+    pub f82: Vec3,
+    pub transmissive: u32,
+    pub diffuse_roughness: f32,
 }
 
 #[repr(C)]
@@ -97,7 +102,15 @@ fn around(axis: Vec3, cos: f32, seed: &mut u32) -> Vec3 {
 // Sample the solid angle subtended by the spherical emitter. The reciprocal
 // PDF is 2*pi*(1-cos_max), cancelling pi in the Lambertian BRDF.
 #[inline]
-fn illumination(p: Vec3, n: Vec3, s: Settings, world: &World<'_>, seed: &mut u32) -> Vec3 {
+fn illumination(
+    p: Vec3,
+    n: Vec3,
+    material: Material,
+    view: Vec3,
+    s: Settings,
+    world: &World<'_>,
+    seed: &mut u32,
+) -> Vec3 {
     if s.radius == 0. {
         // Uniform surface sample on a rectangular emitter, converted to solid angle.
         let delta = s.light + s.edge_u * random(seed) + s.edge_v * random(seed) - p;
@@ -113,7 +126,11 @@ fn illumination(p: Vec3, n: Vec3, s: Settings, world: &World<'_>, seed: &mut u32
             return Vec3::ZERO;
         }
         let area = s.edge_u.cross(s.edge_v).length();
-        return s.emission * (receive * emit * area / (std::f32::consts::PI * d2));
+        return product(
+            s.emission,
+            eon::evaluate(material.color, material.diffuse_roughness, view, n, wi),
+        ) * (receive * fresnel::escape(receive, material.ior) * emit * area
+            / (std::f32::consts::PI * d2));
     }
     let to_light = s.light - p;
     let d2 = to_light.length_squared();
@@ -136,7 +153,10 @@ fn illumination(p: Vec3, n: Vec3, s: Settings, world: &World<'_>, seed: &mut u32
     if world.occluded(shadow) {
         Vec3::ZERO
     } else {
-        s.emission * (2. * span * cosine)
+        product(
+            s.emission,
+            eon::evaluate(material.color, material.diffuse_roughness, view, n, wi),
+        ) * (2. * span * cosine * fresnel::escape(cosine, material.ior))
     }
 }
 
@@ -180,7 +200,7 @@ fn sample(
     };
     let mut weight = Vec3::new(1., 1., 1.);
     // Diffuse next-event estimation already accounts for emitter hits.
-    // Camera and metal rays still need to see the light directly.
+    // Camera and specular rays still need to see the light directly.
     let mut count_emitter = true;
     let dome = s.sky_width > 0;
     for depth in 0..=s.depth {
@@ -222,40 +242,96 @@ fn sample(
         }
         let hit = ray.at(ray.t_max);
         normal = normal.normalize();
-        if normal.dot(ray.direction) > 0. {
+        let exiting = normal.dot(ray.direction) > 0.;
+        if exiting {
             normal = -normal;
         }
         let p = hit + normal * EPS;
         let material = materials[id as usize];
-        weight = product(weight, material.color);
-        count_emitter = material.alpha >= 0.;
-        if material.alpha > 0. {
-            let (bounce, factor) = super::ggx::reflection(
-                -ray.direction,
-                normal,
-                material.alpha,
-                s.bounded != 0,
-                random(seed),
-                random(seed),
-            );
+        let view = -ray.direction;
+        if material.transmissive != 0 {
+            let eta = if exiting {
+                1. / material.ior
+            } else {
+                material.ior
+            };
+            let (bounce, factor) = super::ggx::glass(view, normal, material.alpha, eta, seed);
             if factor <= 0. {
                 break;
             }
             weight = weight * factor;
+            count_emitter = true;
+            let origin = if bounce.dot(normal) > 0. {
+                p
+            } else {
+                hit - normal * EPS
+            };
+            ray = Ray::new(origin, bounce, EPS, f32::INFINITY);
+            continue;
+        }
+        let cos_v = view.dot(normal);
+        let dielectric = material.ior > 0.;
+        let fv = if dielectric {
+            fresnel::dielectric(cos_v, material.ior)
+        } else {
+            0.
+        };
+        // Choose one lobe. On rough surfaces the sampled facet can have
+        // different Fresnel, so retain support for both lobes at grazing.
+        let probability = if dielectric && material.alpha > 0. && material.ior != 1. {
+            fv.max(0.05).min(0.95)
+        } else {
+            fv
+        };
+        count_emitter = material.alpha >= 0. && (!dielectric || random(seed) < probability);
+        if count_emitter {
+            let (bounce, factor, facet_cos) = if material.alpha > 0. {
+                super::ggx::reflection(
+                    view,
+                    normal,
+                    material.alpha,
+                    s.bounded != 0,
+                    random(seed),
+                    random(seed),
+                )
+            } else {
+                (ray.direction.reflect(normal).normalize(), 1., cos_v)
+            };
+            if factor <= 0. {
+                break;
+            }
+            let loss = compensation::loss_ratio(material.alpha, cos_v);
+            if dielectric {
+                // For smooth dielectrics the Fresnel factor cancels the lobe probability.
+                if material.alpha > 0. {
+                    weight = weight
+                        * (factor
+                            * compensation::scale(
+                                fresnel::dielectric(facet_cos, material.ior),
+                                loss,
+                            )
+                            / probability);
+                }
+            } else {
+                weight = product(
+                    weight,
+                    compensation::metal(
+                        fresnel::metal(material.color, material.f82, facet_cos),
+                        loss,
+                    ),
+                ) * factor;
+            }
             ray = Ray::new(p, bounce, EPS, f32::INFINITY);
             continue;
         }
-        if material.alpha == 0. {
-            ray = Ray::new(
-                p,
-                ray.direction.reflect(normal).normalize(),
-                EPS,
-                f32::INFINITY,
-            );
-            continue;
+        if dielectric && material.alpha > 0. {
+            weight = weight * ((1. - fv) / (1. - probability));
         }
         if !dome {
-            let direct = product(weight, illumination(p, normal, s, world, seed));
+            let direct = product(
+                weight,
+                illumination(p, normal, material, view, s, world, seed),
+            );
             if depth == 0 {
                 result.direct = direct;
             }
@@ -264,8 +340,18 @@ fn sample(
                 break;
             }
         }
-        // Cosine-weighted sampling cancels the diffuse cosine and PDF.
-        let bounce = around(normal, random(seed).sqrt(), seed);
+        let r = material.diffuse_roughness;
+        let (bounce, ratio) = if r > 0. {
+            eon::sample(view, normal, r, random(seed), random(seed))
+        } else {
+            (around(normal, random(seed).sqrt(), seed), 1.)
+        };
+        let cosine = normal.dot(bounce);
+        if cosine <= 0. {
+            break;
+        }
+        let diffuse = eon::evaluate(material.color, r, view, normal, bounce);
+        weight = product(weight, diffuse) * (ratio * fresnel::escape(cosine, material.ior));
         ray = Ray::new(p, bounce, EPS, f32::INFINITY);
     }
     result

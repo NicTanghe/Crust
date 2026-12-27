@@ -30,7 +30,14 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
     for surface in scene.surfaces {
         let material = crate::renderer::Material {
             color: vec3(surface.albedo),
-            alpha: surface.metal_roughness.map_or(-1., |r| r * r),
+            f82: crate::renderer::fresnel::coefficient(
+                vec3(surface.albedo),
+                vec3(surface.metal_tint),
+            ),
+            transmissive: surface.transmissive as u32,
+            diffuse_roughness: surface.diffuse_roughness,
+            ior: surface.dielectric_ior.unwrap_or(0.),
+            alpha: surface.specular_roughness.map_or(-1., |r| r * r),
         };
         let id = surface.geometry_id;
         match surface.shape {

@@ -9,6 +9,10 @@ fn tri(x: f32, y: f32, z: f32) -> Surface {
         radius: 0.,
         material: super::super::Material {
             color: a,
+            ior: 0.,
+            f82: Vec3::ZERO,
+            transmissive: 0,
+            diffuse_roughness: 0.,
             alpha: -1.,
         },
     }

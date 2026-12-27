@@ -1,0 +1,43 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    subLayers = [@cornellbox_roughness.usda@]
+    doc = "Same blue base, left to right: matte, smooth dielectric and rough dielectric."
+)
+
+over "World"
+{
+    over "Materials"
+    {
+        over "mirror"
+        {
+            over "Surface"
+            {
+                color3f inputs:baseColor = (0.025, 0.095, 0.26)
+                float inputs:baseMetalness = 0
+                float inputs:specularWeight = 0
+            }
+        }
+        over "polished"
+        {
+            over "Surface"
+            {
+                color3f inputs:baseColor = (0.025, 0.095, 0.26)
+                float inputs:baseMetalness = 0
+                float inputs:specularIor = 1.5
+                float inputs:specularRoughness = 0
+            }
+        }
+        over "rough"
+        {
+            over "Surface"
+            {
+                color3f inputs:baseColor = (0.025, 0.095, 0.26)
+                float inputs:baseMetalness = 0
+                float inputs:specularIor = 1.5
+                float inputs:specularRoughness = 0.4
+            }
+        }
+    }
+}
