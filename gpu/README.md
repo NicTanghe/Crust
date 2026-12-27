@@ -83,6 +83,7 @@ a finite render and 1–32 surface bounces.
 ## MaterialX and render passes
 
 ```bash
+cargo oxide run -- -i ../samples/materialx_dynamic.usda --aov albedo --preview
 cargo oxide run -- -i ../samples/materialx_basic.usda --preview
 cargo oxide run -- -i ../samples/materialx_basic.usda --aov normal --spp 8 -o normal.png
 cargo oxide run -- -i ../samples/materialx_inline.usda --aov albedo --preview
@@ -94,21 +95,38 @@ mint sphere where the preview fallback would give red. The [external document
 sample](../samples/materialx_basic.usda) exercises UV tiles, image textures,
 normal maps, metal and lacquer.
 
-Crust's Rust MaterialX compiler reads the graph. The [host baker](src/renderer/mtlx/bake.rs)
-evaluates static UV patterns once at load time, using mesh `primvars:st` or
-spherical UVs. Set `--bake-size` to 2–4096 texels per tile edge (default 128).
-Doubling it quadruples texture storage. The parameter atlas is limited to
-512 MiB. Fine details can blur at low resolutions. Constant graphs need one
-sample per leaf. [CUDA shading](src/renderer/mtlx.rs) filters the parameters
-bilinearly, transforms tangent-space normals and samples the closure tree.
+The [dynamic sample](../samples/materialx_dynamic.mtlx) builds rings from
+world position and blends turquoise toward orange using the incoming ray
+and the surface normal. It has no UVs or image textures. Move the camera in
+the USD file to see the tint change while the rings stay fixed on the panel.
+
+Crust's Rust MaterialX compiler folds constants on the CPU. The [GPU importer](src/renderer/mtlx/compile.rs)
+turns the optimized graph into instructions. The [CUDA interpreter](src/renderer/mtlx/program.rs)
+runs at each hit, before sampling a closure. It supports position, normal,
+view direction, UVs, image lookups, normal maps, unary and binary math,
+dot products, mix, clamp, contrast, remap, invert, channel operations,
+luminance, smoothstep and comparisons. Fully constant materials bypass the
+interpreter. The render log reports instruction and tile counts.
+
+Image nodes use bilinear filtering on linear RGBA texels at the finest decoded
+level. Single images repeat and UDIM sets select a tile before filtering.
+The device holds up to 512 MiB of image texels. Lower `CRUST_TEX_MAX` for
+large preloaded assets. Mip selection and on-demand GPU streaming are pending.
+
+The interpreter holds 48 four-channel slots per graph including constants.
+Larger graphs and unsupported operations such as cell noise or height-to-normal
+can use the [UV baker](src/renderer/mtlx/bake.rs) if independent of world-space
+inputs. The importer logs this fallback and rejects incompatible dynamic graphs.
+Only the fallback uses `--bake-size` (2–4096 texels per tile edge, default 128)
+and the separate 512 MiB parameter atlas limit.
 
 Supported combinations include mix, add, multiply and approximate dielectric
 layers over diffuse or metal. Diffuse models include EON, Oren–Nayar and
 Burley. Isotropic GGX supports conductors and dielectric interfaces.
 A combined reflection/transmission dielectric is supported for closed glass.
 Separate transmission-only lobes, thin walls, cutouts, emissive materials,
-thin films, anisotropy, volumes, hair, sheen, subsurface and position- or
-view-dependent patterns are outside this subset.
+thin films, anisotropy, volumes, hair, sheen, subsurface and arbitrary
+primvar inputs are outside this subset.
 
 Choose one pass per run with `--aov`. Each can be previewed or saved as RGB PNG.
 
@@ -140,7 +158,7 @@ emitter hits, direct lighting and path continuation.
 | Glass | Dielectric with `transmissionWeight=1` | Fresnel reflection or transmission |
 
 After BVH construction, identical material records share a GPU table entry.
-A 32-bit index per primitive preserves the BVH's hit order. MaterialX also stores per-primitive UV data, closure nodes and baked parameters.
+A 32-bit index per primitive preserves the BVH's hit order. MaterialX also stores per-primitive UV data, closure nodes, instructions, image tiles and parameters.
 Scenes with all unique materials pay for the extra index without saving space.
 
 ## Mirror reflections

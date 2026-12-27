@@ -14,6 +14,13 @@ use std::sync::Arc;
 /// [`Texture::eval`] from every render thread, so implementations are shared
 /// immutably — a host that caches lazily needs its own synchronisation.
 pub trait Texture: Send + Sync {
+    /// Resident image layouts for device upload. Each entry gives the UDIM
+    /// number (zero for periodic images), width and height at level zero.
+    /// Hosts without a discrete image representation leave this empty.
+    fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+        Vec::new()
+    }
+
     /// Samples at `(u, v)` over a footprint `width` wide, returning linear
     /// RGBA.
     ///

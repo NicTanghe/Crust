@@ -526,6 +526,22 @@ impl UvTexture {
 }
 
 impl Texture2D for UvTexture {
+    fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+        fn layout<T>(tiles: &[Tile<T>], tiled: bool) -> Vec<(u32, usize, usize)> {
+            tiles
+                .iter()
+                .map(|t| {
+                    let l = &t.levels[0];
+                    (if tiled { t.number } else { 0 }, l.width, l.height)
+                })
+                .collect()
+        }
+        match &self.storage {
+            Storage::U8(tiles) => layout(tiles, self.tiled),
+            Storage::F32(tiles) => layout(tiles, self.tiled),
+        }
+    }
+
     fn eval(&self, u: f32, v: f32, width: f32) -> [f32; 4] {
         let _p = crust_core::profile::scope(crust_core::profile::Section::Texture);
         if !u.is_finite() || !v.is_finite() {

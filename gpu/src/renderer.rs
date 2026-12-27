@@ -13,7 +13,7 @@ mod fresnel;
 mod material;
 pub(crate) mod mtlx;
 pub(crate) use material::Material;
-use mtlx::{Atlas, Chart, Maps, Node as GraphNode, Param};
+use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
 mod transport;
 #[cfg(test)]
@@ -65,6 +65,9 @@ mod kernels {
         charts: &[Chart],
         graph: &[GraphNode],
         values: &[Param],
+        code: &[Instruction],
+        tiles: &[Tile],
+        texels: &[Value],
         start: u64,
         end: u64,
         mut output: DisjointSlice<Sum>,
@@ -82,6 +85,9 @@ mod kernels {
                     charts,
                     nodes: graph,
                     values,
+                    code,
+                    tiles,
+                    texels,
                 },
                 &World { nodes, blocks },
                 sky,
@@ -122,6 +128,9 @@ fn render_scene(
     let charts = DeviceBuffer::from_host(&stream, &atlas.charts)?;
     let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
     let values = DeviceBuffer::from_host(&stream, &atlas.values)?;
+    let code = DeviceBuffer::from_host(&stream, &atlas.code)?;
+    let tiles = DeviceBuffer::from_host(&stream, &atlas.tiles)?;
+    let texels = DeviceBuffer::from_host(&stream, &atlas.texels)?;
     let environment = DeviceBuffer::from_host(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
@@ -167,6 +176,9 @@ fn render_scene(
             &charts,
             &graph,
             &values,
+            &code,
+            &tiles,
+            &texels,
             start,
             end,
             out,
@@ -218,10 +230,12 @@ pub fn run(
     s.aov = aov;
     if !atlas.charts.is_empty() {
         println!(
-            "MaterialX | {} UV charts | {} closure nodes | {} parameter samples",
+            "MaterialX | {} UV charts | {} closure nodes | {} parameter samples | {} CUDA instructions | {} texture tiles",
             atlas.charts.len(),
             atlas.nodes.len(),
-            atlas.values.len()
+            atlas.values.len(),
+            atlas.code.len(),
+            atlas.tiles.len()
         );
     }
     s.bounded = bounded as u32;

@@ -1,4 +1,4 @@
-//! UV pattern values are baked by crust-mtlx. CUDA selects and shades the
+//! Evaluate MaterialX patterns and shade the selected
 //! closure at each hit, including view-dependent reflection and refraction.
 use super::{
     Material,
@@ -7,6 +7,10 @@ use super::{
 };
 use crate::vec3::Vec3;
 mod bake;
+mod compile;
+mod program;
+use program::{Bindings, LIMIT, Slots};
+pub(crate) use program::{Instruction, Tile, Value};
 
 pub(crate) const GRAPH: u32 = 16;
 const MIX: u32 = 10;
@@ -21,6 +25,10 @@ pub(crate) struct Atlas {
     pub charts: Vec<Chart>,
     pub nodes: Vec<Node>,
     pub values: Vec<Param>,
+    pub code: Vec<Instruction>,
+    pub texels: Vec<Value>,
+    pub tiles: Vec<Tile>,
+    images: std::collections::HashMap<usize, (u32, u32)>,
 }
 
 #[repr(C)]
@@ -39,6 +47,8 @@ pub(crate) struct Chart {
     resolution: u32,
     root: u32,
     sphere: u32,
+    first: u32,
+    count: u32,
 }
 
 #[repr(C)]
@@ -48,6 +58,7 @@ pub(crate) struct Node {
     a: u32,
     b: u32,
     offset: u32,
+    bindings: Bindings,
 }
 
 #[repr(C)]
@@ -66,6 +77,9 @@ pub(super) struct Maps<'a> {
     pub charts: &'a [Chart],
     pub nodes: &'a [Node],
     pub values: &'a [Param],
+    pub code: &'a [Instruction],
+    pub texels: &'a [Value],
+    pub tiles: &'a [Tile],
 }
 
 impl Param {
@@ -143,7 +157,7 @@ fn mapped(n: Vec3, t: Vec3, local: Vec3, view: Vec3) -> Vec3 {
 }
 
 impl Maps<'_> {
-    #[inline]
+    #[inline(always)]
     pub(super) fn scatter(
         self,
         material: &mut Material,
@@ -160,8 +174,24 @@ impl Maps<'_> {
         let chart = self.charts[(material.kind - GRAPH) as usize];
         let geom = *n;
         let (u, v, t) = chart.coordinates(hit, if exiting { -geom } else { geom });
+        let mut slots = [Value([0.; 4]); LIMIT];
+        self.evaluate(chart, &mut slots, hit, view, geom, t, u, v);
         let mut id = chart.root;
         let mut coat = 0.;
+        let read = |node: Node, slots: &Slots| {
+            let mut p = chart.read(self.values, node.offset, u, v);
+            if chart.count > 0 {
+                p = node.bindings.apply(p, slots, node.kind == MULTIPLY, geom);
+                if p.normal.dot(geom) > 0. && p.normal.dot(view) > 0. {
+                    p.normal = p.normal.normalize();
+                } else {
+                    p.normal = geom;
+                }
+            } else {
+                p.normal = mapped(geom, t, p.normal, view);
+            }
+            p
+        };
         loop {
             let node = self.nodes[id as usize];
             if node.kind == EMPTY {
@@ -174,8 +204,8 @@ impl Maps<'_> {
             }
             if node.kind == LAYER {
                 let top = self.nodes[node.a as usize];
-                let p = chart.read(self.values, top.offset, u, v);
-                let shading = mapped(geom, t, p.normal, view);
+                let p = read(top, &slots);
+                let shading = p.normal;
                 // A partially covered interface passes uncovered paths unchanged.
                 if aov != 1 && aov != 2 && aov != 3 && (p.weight >= 1. || random(seed) < p.weight) {
                     let interface = Material {
@@ -206,7 +236,7 @@ impl Maps<'_> {
                 id = node.b;
                 continue;
             }
-            let p = chart.read(self.values, node.offset, u, v);
+            let p = read(node, &slots);
             if node.kind == MIX {
                 id = if random(seed) < p.weight {
                     node.a
@@ -220,7 +250,7 @@ impl Maps<'_> {
                 id = node.a;
                 continue;
             }
-            *n = mapped(geom, t, p.normal, view);
+            *n = p.normal;
             *material = Material {
                 kind: node.kind,
                 color: p.color,
@@ -284,6 +314,72 @@ mod tests {
     }
 
     #[test]
+    fn cuda_world_space_pattern_matches_materialx_interpreter() -> Result<()> {
+        use crust_core::{
+            Vec3A,
+            mtlx::{Bsdf, Closure, ShadeCtx},
+            snapshot::{self, Shading},
+        };
+        let file = Path::new("../samples/materialx_dynamic.usda");
+        let (mut s, objects, sky, maps) = scene::load_scene(file, 2)?;
+        assert!(maps.texels.is_empty());
+        assert_eq!(maps.values.len(), 1);
+        assert!(maps.charts.iter().all(|c| c.count > 0 && c.resolution == 1));
+        s.aov = 1;
+        s.width = 160;
+        s.height = 90;
+        s.samples = 1;
+        let mut pixels = Vec::new();
+        render_scene(s, &objects, &sky, &maps, Builder::Msah, false, |sums, n| {
+            pixels = sums.iter().map(|p| p.average(n, false)).collect();
+            Ok(false)
+        })?;
+        let source = snapshot::from_usd(file, &crust_assets::FileAssets::new())?;
+        let Shading::MaterialX(graph) = &source.surfaces[0].material else {
+            panic!("missing graph")
+        };
+        let Closure::Leaf(l) = &graph.1.nodes[graph.1.root.unwrap() as usize] else {
+            panic!("missing leaf")
+        };
+        let Bsdf::Diffuse { color, .. } = l.bsdf else {
+            panic!("expected diffuse")
+        };
+        let to_cpu = |p: Vec3| Vec3A::new(p.x, p.y, p.z);
+        let mut slots = Vec::new();
+        // Recreate the first camera sample on the fixture's z=0 plane.
+        for y in (10..80).step_by(7) {
+            for x in (10..150).step_by(5) {
+                let i = y * s.width + x;
+                let mut seed = i;
+                let u = (x as f32 + random(&mut seed)) / s.width as f32;
+                let v = 1. - (y as f32 + random(&mut seed)) / s.height as f32;
+                let ray = (s.lower_left + s.horizontal * u + s.vertical * v).normalize();
+                let hit = s.eye + ray * (-s.eye.z / ray.z);
+                graph.0.eval(
+                    &ShadeCtx {
+                        uv: (0., 0.),
+                        normal: Vec3A::Z,
+                        tangent: Vec3A::ZERO,
+                        position: to_cpu(hit),
+                        view: to_cpu(ray),
+                        uv_width: 0.,
+                        curve: None,
+                        primvars: &[],
+                    },
+                    &mut slots,
+                );
+                let reference = slots[color as usize].rgb();
+                let actual = to_cpu(pixels[i as usize]);
+                assert!(
+                    (actual - reference).length() < 0.0002,
+                    "({x},{y}) got {actual:?}, expected {reference:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inline_openpbr_wins_over_preview_fallback() -> Result<()> {
         let p = render("../samples/materialx_inline.usda", 1)?;
         let center = p[45 * 160 + 80];
@@ -297,6 +393,10 @@ mod tests {
     #[test]
     fn external_graph_uv_tiles_normal_map_and_passes() -> Result<()> {
         let file = "../samples/materialx_basic.usda";
+        let (_, _, _, atlas) = scene::load_scene(Path::new(file), 2)?;
+        assert_eq!(atlas.tiles.len(), 5);
+        assert!(atlas.charts.iter().all(|c| c.resolution == 1));
+        assert!(atlas.code.iter().any(|op| op.kind == program::IMAGE));
         let a = render(file, 1)?;
         let left = 20 * 160 + 45;
         let right = 20 * 160 + 102;

@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<materialx version="1.39">
+  <position name="P" type="vector3">
+    <input name="space" type="string" value="world" />
+  </position>
+  <normal name="N" type="vector3" />
+  <viewdirection name="V" type="vector3" />
+  <dotproduct name="radius2" type="float">
+    <input name="in1" type="vector3" nodename="P" />
+    <input name="in2" type="vector3" nodename="P" />
+  </dotproduct>
+  <multiply name="phase" type="float">
+    <input name="in1" type="float" nodename="radius2" />
+    <input name="in2" type="float" value="9" />
+  </multiply>
+  <sin name="wave" type="float">
+    <input name="in" type="float" nodename="phase" />
+  </sin>
+  <smoothstep name="mask" type="float">
+    <input name="in" type="float" nodename="wave" />
+    <input name="low" type="float" value="-0.85" />
+    <input name="high" type="float" value="0.85" />
+  </smoothstep>
+  <dotproduct name="angle" type="float">
+    <input name="in1" type="vector3" nodename="N" />
+    <input name="in2" type="vector3" nodename="V" />
+  </dotproduct>
+  <smoothstep name="edge" type="float">
+    <input name="in" type="float" nodename="angle" />
+    <input name="low" type="float" value="-1" />
+    <input name="high" type="float" value="-0.82" />
+  </smoothstep>
+  <mix name="tint" type="color3">
+    <input name="bg" type="color3" value="0.02, 0.79, 0.65" />
+    <input name="fg" type="color3" value="1, 0.29, 0.04" />
+    <input name="mix" type="float" nodename="edge" />
+  </mix>
+  <mix name="pattern" type="color3">
+    <input name="bg" type="color3" value="0.014, 0.022, 0.065" />
+    <input name="fg" type="color3" nodename="tint" />
+    <input name="mix" type="float" nodename="mask" />
+  </mix>
+  <oren_nayar_diffuse_bsdf name="matte" type="BSDF">
+    <input name="color" type="color3" nodename="pattern" />
+  </oren_nayar_diffuse_bsdf>
+  <surface name="finish" type="surfaceshader">
+    <input name="bsdf" type="BSDF" nodename="matte" />
+  </surface>
+  <surfacematerial name="rings" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="finish" />
+  </surfacematerial>
+</materialx>

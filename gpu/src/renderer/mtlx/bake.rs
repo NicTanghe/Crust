@@ -110,8 +110,8 @@ fn parameter(node: &Closure, slots: &[Val]) -> Result<Param> {
 }
 
 impl Atlas {
-    /// Compile closure topology once. Only the UV-dependent pattern program
-    /// runs on the host. A constant graph needs one sample per leaf.
+    /// Compile the closure tree and device program. Only unsupported static
+    /// patterns require sampling a parameter grid.
     pub(crate) fn bake(
         &mut self,
         program: &Program,
@@ -130,7 +130,7 @@ impl Atlas {
                 Op::Texture { tex: None, .. } => {
                     return Err("MaterialX image asset unavailable".into());
                 }
-                Op::Position | Op::ViewDirection | Op::Curve { .. } | Op::Primvar { .. } => {
+                Op::Curve { .. } | Op::Primvar { .. } => {
                     return Err(
                         format!("MaterialX operation cannot be baked in UV space: {op:?}").into(),
                     );
@@ -138,23 +138,31 @@ impl Atlas {
                 _ => {}
             }
         }
-        let resolution = if program.reads_chart() { size } else { 1 };
+        let (first, instructions) = self.compile(program, closures)?;
+        let native = instructions != 0;
+        let resolution = if !native && program.reads_chart() {
+            size
+        } else {
+            1
+        };
         let (mut lo, mut hi) = ([0., 0.], [1., 1.]);
-        if resolution > 1
+        if program.reads_chart()
             && let Shape::Mesh { uvs, .. } = shape
         {
             let corners = uvs
                 .as_ref()
                 .ok_or("MaterialX texture requires mesh primvars:st")?;
-            lo = [f32::INFINITY; 2];
-            hi = [f32::NEG_INFINITY; 2];
-            for uv in corners.iter().flatten() {
-                for i in 0..2 {
-                    if !uv[i].is_finite() {
-                        return Err("Invalid mesh UV".into());
+            if corners.iter().flatten().flatten().any(|v| !v.is_finite()) {
+                return Err("Invalid mesh UV".into());
+            }
+            if !native {
+                lo = [f32::INFINITY; 2];
+                hi = [f32::NEG_INFINITY; 2];
+                for uv in corners.iter().flatten() {
+                    for i in 0..2 {
+                        lo[i] = lo[i].min(uv[i].floor());
+                        hi[i] = hi[i].max(uv[i].ceil());
                     }
-                    lo[i] = lo[i].min(uv[i].floor());
-                    hi[i] = hi[i].max(uv[i].ceil());
                 }
             }
         }
@@ -232,6 +240,7 @@ impl Atlas {
                 a,
                 b,
                 offset: offset as u32,
+                bindings: compile::bindings(node, program.consts.len()),
             });
         }
         let mut slots = Vec::new();
@@ -240,19 +249,26 @@ impl Atlas {
                 lo[0] + ((j % width as usize) as f32 + 0.5) / resolution as f32,
                 lo[1] + ((j / width as usize) as f32 + 0.5) / resolution as f32,
             );
-            program.eval(
-                &ShadeCtx {
-                    uv,
-                    normal: Vec3A::Z,
-                    tangent: Vec3A::X,
-                    view: -Vec3A::Z,
-                    position: Vec3A::ZERO,
-                    uv_width: 1. / resolution as f32,
-                    curve: None,
-                    primvars: &[],
-                },
-                &mut slots,
-            );
+            if native {
+                // Only constants are consumed on the host. Dynamic bindings
+                // overwrite their fields before shading on the device.
+                slots.extend_from_slice(&program.consts);
+                slots.resize(program.len(), Val::float(1.));
+            } else {
+                program.eval(
+                    &ShadeCtx {
+                        uv,
+                        normal: Vec3A::Z,
+                        tangent: Vec3A::X,
+                        view: -Vec3A::Z,
+                        position: Vec3A::ZERO,
+                        uv_width: 1. / resolution as f32,
+                        curve: None,
+                        primvars: &[],
+                    },
+                    &mut slots,
+                );
+            }
             if closures
                 .thin_walled
                 .is_some_and(|slot| slots[slot as usize].x() != 0.)
@@ -276,6 +292,8 @@ impl Atlas {
             height,
             resolution,
             root,
+            first,
+            count: instructions,
             sphere: matches!(shape, Shape::Sphere { .. }) as u32,
         })
     }

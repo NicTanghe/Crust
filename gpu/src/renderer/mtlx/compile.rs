@@ -1,0 +1,285 @@
+//! Lower crust-mtlx slots directly to device instructions. An unsupported
+//! static program can still use the UV baker. Never bake a world-space input.
+use super::{program::*, *};
+use crate::Result;
+use crust_core::mtlx::{Bsdf, Closure, Closures, Op, Program, TextureRef};
+use std::sync::Arc;
+
+impl Atlas {
+    fn upload_image(&mut self, tex: &TextureRef) -> Result<(u32, u32)> {
+        let key = Arc::as_ptr(&tex.0) as *const () as usize;
+        if let Some(&range) = self.images.get(&key) {
+            return Ok(range);
+        }
+        let start = self.tiles.len() as u32;
+        for (number, width, height) in tex.0.image_tiles() {
+            let count = width.checked_mul(height).ok_or("Texture size overflow")?;
+            if count == 0 || count > 512 * 1024 * 1024 / size_of::<Value>() - self.texels.len() {
+                return Err("Invalid texture dimensions or CUDA textures exceed 512 MiB. Lower CRUST_TEX_MAX".into());
+            }
+            let tile = number.saturating_sub(1001);
+            let offset = self.texels.len() as u32;
+            self.texels.try_reserve(count)?;
+            for y in 0..height {
+                let v = (tile / 10) as f32 + (y as f32 + 0.5) / height as f32;
+                for x in 0..width {
+                    let u = (tile % 10) as f32 + (x as f32 + 0.5) / width as f32;
+                    self.texels.push(Value(tex.eval(u, v, 0.)));
+                }
+            }
+            self.tiles.push(Tile {
+                number,
+                width: width as u32,
+                height: height as u32,
+                offset,
+            });
+        }
+        let range = (start, self.tiles.len() as u32);
+        self.images.insert(key, range);
+        Ok(range)
+    }
+
+    pub(super) fn compile(&mut self, p: &Program, c: &Closures) -> Result<(u32, u32)> {
+        if !p.is_well_formed() {
+            return Err("Invalid MaterialX operands".into());
+        }
+        let dynamic = |s: u32| s as usize >= p.consts.len();
+        if p.ops.is_empty() {
+            return Ok((0, 0));
+        }
+        let fallback = |reason: &str| -> Result<(u32, u32)> {
+            if p.ops
+                .iter()
+                .any(|op| matches!(op, Op::Normal | Op::Position | Op::ViewDirection))
+            {
+                return Err(
+                    format!("Cannot bake a world-dependent MaterialX graph: {reason}").into(),
+                );
+            }
+            eprintln!("MaterialX UV bake fallback: {reason}");
+            Ok((0, 0))
+        };
+        if p.len() > LIMIT {
+            return fallback("more than 48 slots");
+        }
+        if c.thin_walled.is_some_and(dynamic) {
+            return fallback("varying thin walls");
+        }
+        for node in &c.nodes {
+            if let Closure::Leaf(l) = node {
+                match l.bsdf {
+                    Bsdf::Conductor {
+                        ior, extinction, ..
+                    } if dynamic(ior) || dynamic(extinction) => {
+                        return fallback("varying complex IOR");
+                    }
+                    Bsdf::Schlick {
+                        color90, exponent, ..
+                    } if dynamic(color90) || dynamic(exponent) => {
+                        return fallback("varying F90 or exponent");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut code: Vec<Instruction> = p
+            .consts
+            .iter()
+            .map(|v| Instruction {
+                kind: CONSTANT,
+                data: Value(v.v),
+                lanes: v.arity as u32,
+                ..Default::default()
+            })
+            .collect();
+        for op in &p.ops {
+            let mut ins = Instruction::default();
+            let mut idx = 0;
+            op.clone().for_each_operand(|s| {
+                ins.args[idx] = *s;
+                let width = code[*s as usize].lanes;
+                if idx == 0 {
+                    ins.input_lanes = width;
+                }
+                ins.lanes = ins.lanes.max(width);
+                idx += 1;
+            });
+            ins.kind = match op {
+                Op::Const(v) => {
+                    ins.data = Value(v.v);
+                    ins.lanes = v.arity as u32;
+                    CONSTANT
+                }
+                Op::Position => {
+                    ins.lanes = 3;
+                    POSITION
+                }
+                Op::ViewDirection => {
+                    ins.lanes = 3;
+                    VIEW
+                }
+                Op::Normal => {
+                    ins.lanes = 3;
+                    NORMAL
+                }
+                Op::TexCoord { shift } if *shift == [0.; 2] => {
+                    ins.lanes = 2;
+                    UV
+                }
+                Op::Texture {
+                    tex: Some(tex),
+                    scale,
+                    offset,
+                    arity,
+                    coord,
+                    shift,
+                    ..
+                } if *shift == [0.; 2] => {
+                    if tex.0.image_tiles().is_empty() {
+                        return fallback("texture has no discrete tiles");
+                    }
+                    ins.aux = coord.is_some() as u32;
+                    ins.data = Value([scale[0], scale[1], offset[0], offset[1]]);
+                    ins.lanes = *arity as u32;
+                    IMAGE
+                }
+                Op::NormalMap { .. } => {
+                    ins.lanes = 3;
+                    NORMAL_MAP
+                }
+                Op::Unary { op, .. } => {
+                    ins.aux = *op as u32;
+                    UNARY
+                }
+                Op::Binary { op, .. } => {
+                    ins.aux = *op as u32;
+                    BINARY
+                }
+                Op::Mix { .. } => MIX_VALUE,
+                Op::Clamp { .. } => CLAMP,
+                Op::Contrast { .. } => CONTRAST,
+                Op::Remap { .. } => REMAP,
+                Op::Invert { .. } => INVERT,
+                Op::Convert { arity, .. } => {
+                    ins.lanes = *arity as u32;
+                    CONVERT
+                }
+                Op::Extract { index, .. } => {
+                    ins.lanes = 1;
+                    ins.aux = (*index).min(3) as u32;
+                    EXTRACT
+                }
+                Op::Combine3 { .. } => {
+                    ins.lanes = 3;
+                    COMBINE3
+                }
+                Op::Combine2 { b, .. } => {
+                    ins.lanes = (ins.input_lanes + code[*b as usize].lanes).min(4);
+                    COMBINE2
+                }
+                Op::DotProduct { .. } => {
+                    ins.input_lanes = ins.lanes;
+                    ins.lanes = 1;
+                    DOT
+                }
+                Op::Luminance { .. } => {
+                    ins.lanes = ins.input_lanes;
+                    ins.input_lanes = 3;
+                    LUMA
+                }
+                Op::Smoothstep { .. } => SMOOTH,
+                Op::Select { cmp, in1, in2, .. } => {
+                    ins.aux = *cmp as u32;
+                    let a = code[*in1 as usize].lanes;
+                    let b = code[*in2 as usize].lanes;
+                    if a != b && a.min(b) > 1 {
+                        return fallback("mixed vector branch widths");
+                    }
+                    ins.lanes = a.max(b);
+                    SELECT
+                }
+                _ => return fallback(&format!("{op:?}")),
+            };
+            if !(1..=4).contains(&ins.lanes) {
+                return Err("Invalid MaterialX value width".into());
+            }
+            code.push(ins);
+        }
+        // The device GGX lobe has one roughness axis. Keep the existing
+        // per-texel anisotropy check unless both axes are provably identical.
+        for node in &c.nodes {
+            let Closure::Leaf(leaf) = node else { continue };
+            let rough = match leaf.bsdf {
+                Bsdf::Dielectric { roughness, .. }
+                | Bsdf::Schlick { roughness, .. }
+                | Bsdf::Conductor { roughness, .. } => roughness,
+                _ => continue,
+            };
+            if dynamic(rough) {
+                let r = code[rough as usize];
+                if r.lanes > 1
+                    && !(r.kind == CONVERT && r.input_lanes == 1)
+                    && !(r.kind == COMBINE2 && r.args[0] == r.args[1] && r.input_lanes == 1)
+                {
+                    return fallback("independent GGX roughness axes");
+                }
+            }
+        }
+        for (i, op) in p.ops.iter().enumerate() {
+            if let Op::Texture { tex: Some(tex), .. } = op {
+                let ins = &mut code[p.consts.len() + i];
+                (ins.args[1], ins.args[2]) = self.upload_image(tex)?;
+            }
+        }
+        let first = self.code.len() as u32;
+        self.code.extend(code);
+        Ok((first, p.len() as u32))
+    }
+}
+
+pub(super) fn bindings(node: &Closure, constants: usize) -> Bindings {
+    let mut b = Bindings::default();
+    let reg = |s: u32| if (s as usize) < constants { 0 } else { s + 1 };
+    match node {
+        Closure::Mix { mix, .. } => b.weight = reg(*mix),
+        Closure::Multiply { weight, .. } => b.color = reg(*weight),
+        Closure::Leaf(l) => {
+            b.weight = reg(l.weight);
+            b.normal = l.normal.map_or(0, |s| s + 1);
+            match l.bsdf {
+                Bsdf::Diffuse {
+                    color, roughness, ..
+                } => {
+                    b.color = reg(color);
+                    b.rough = reg(roughness);
+                }
+                Bsdf::Dielectric {
+                    tint,
+                    ior,
+                    roughness,
+                    ..
+                } => {
+                    b.color = reg(tint);
+                    b.ior = reg(ior);
+                    b.rough = reg(roughness);
+                }
+                Bsdf::Schlick {
+                    color0,
+                    color82,
+                    roughness,
+                    ..
+                } => {
+                    b.color = reg(color0);
+                    if b.color != 0 || reg(color82) != 0 {
+                        b.tint = color82 + 1;
+                    }
+                    b.rough = reg(roughness);
+                }
+                Bsdf::Conductor { roughness, .. } => b.rough = reg(roughness),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    b
+}

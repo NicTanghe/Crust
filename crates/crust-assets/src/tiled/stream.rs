@@ -393,6 +393,16 @@ impl<const HALF: bool, const ALPHA: bool> MipSource for ChartSource<'_, HALF, AL
 }
 
 impl Texture2D for StreamingTexture {
+    fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+        self.charts
+            .iter()
+            .map(|chart| {
+                let l = chart.file.level(0);
+                (if self.tiled { chart.number } else { 0 }, l.width, l.height)
+            })
+            .collect()
+    }
+
     /// The one place the payload is dispatched on: once per lookup rather than
     /// once per texel, and into a sampler monomorphised for that payload. See
     /// [`StreamingTexture::texel`] for what the alternatives cost. A texture
