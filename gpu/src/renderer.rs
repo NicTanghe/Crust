@@ -9,12 +9,16 @@ use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
 
-pub(crate) mod fresnel;
+mod fresnel;
+mod material;
+pub(crate) mod mtlx;
+pub(crate) use material::Material;
+use mtlx::{Atlas, Chart, Maps, Node as GraphNode, Param};
 mod ggx;
 mod transport;
 #[cfg(test)]
 use transport::{EPS, Pixel, random};
-pub(crate) use transport::{Material, Settings, Surface};
+pub(crate) use transport::{Settings, Surface};
 use transport::{Sum, sphere_distance};
 
 struct World<'a> {
@@ -54,9 +58,13 @@ mod kernels {
     pub fn render(
         params: &[Settings],
         materials: &[Material],
+        material_ids: &[u32],
         blocks: &[Block],
         nodes: &[Node],
         sky: &[Vec3],
+        charts: &[Chart],
+        graph: &[GraphNode],
+        values: &[Param],
         start: u64,
         end: u64,
         mut output: DisjointSlice<Sum>,
@@ -69,6 +77,12 @@ mod kernels {
                 i,
                 s,
                 materials,
+                material_ids,
+                Maps {
+                    charts,
+                    nodes: graph,
+                    values,
+                },
                 &World { nodes, blocks },
                 sky,
                 start,
@@ -81,6 +95,7 @@ mod kernels {
 
 // The callback controls the lifetime of the render. The GPU buffers live
 // across frames, and only displayed frames or the requested PNG are read back.
+#[cfg(test)]
 fn render_frames(
     s: Settings,
     objects: &[Surface],
@@ -89,9 +104,24 @@ fn render_frames(
     live: bool,
     frame: impl FnMut(&[Sum], u64) -> Result<bool>,
 ) -> Result<()> {
+    render_scene(s, objects, sky, &Atlas::default(), builder, live, frame)
+}
+
+fn render_scene(
+    s: Settings,
+    objects: &[Surface],
+    sky: &[Vec3],
+    atlas: &Atlas,
+    builder: Builder,
+    live: bool,
+    frame: impl FnMut(&[Sum], u64) -> Result<bool>,
+) -> Result<()> {
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
     let params = DeviceBuffer::from_host(&stream, &[s])?;
+    let charts = DeviceBuffer::from_host(&stream, &atlas.charts)?;
+    let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
+    let values = DeviceBuffer::from_host(&stream, &atlas.values)?;
     let environment = DeviceBuffer::from_host(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
@@ -105,7 +135,15 @@ fn render_frames(
     );
     let nodes = DeviceBuffer::from_host(&stream, &tree.nodes)?;
     let blocks = DeviceBuffer::from_host(&stream, &tree.blocks)?;
-    let attributes = DeviceBuffer::from_host(&stream, &tree.materials)?;
+    let (palette, ids) = material::palette(&tree.materials);
+    println!(
+        "{} shared materials | {} bytes including primitive indices",
+        palette.len(),
+        size_of_val(palette.as_slice()) + size_of_val(ids.as_slice())
+    );
+    let attributes = DeviceBuffer::from_host(&stream, &palette)?;
+    let material_ids = DeviceBuffer::from_host(&stream, &ids)?;
+    drop((palette, ids));
     drop(tree);
     let count = s.width * s.height;
 
@@ -122,9 +160,13 @@ fn render_frames(
             &launch,
             &params,
             &attributes,
+            &material_ids,
             &blocks,
             &nodes,
             &environment,
+            &charts,
+            &graph,
+            &values,
             start,
             end,
             out,
@@ -169,8 +211,19 @@ pub fn run(
     spp: Option<u32>,
     builder: Builder,
     bounded: bool,
+    aov: u32,
+    bake_size: u32,
 ) -> Result<()> {
-    let (mut s, geometry, sky) = super::scene::load(path)?;
+    let (mut s, geometry, sky, atlas) = super::scene::load_scene(path, bake_size)?;
+    s.aov = aov;
+    if !atlas.charts.is_empty() {
+        println!(
+            "MaterialX | {} UV charts | {} closure nodes | {} parameter samples",
+            atlas.charts.len(),
+            atlas.nodes.len(),
+            atlas.values.len()
+        );
+    }
     s.bounded = bounded as u32;
     if let Some(count) = spp {
         if !(1..=4096).contains(&count) {
@@ -186,7 +239,7 @@ pub fn run(
         s.samples,
         s.depth
     );
-    if preview {
+    if preview && aov == 0 {
         println!("Live render | D toggles direct lighting | Esc stops rendering");
     }
     let mut window = if preview {
@@ -197,28 +250,42 @@ pub fn run(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
+            aov,
         )?)
     } else {
         None
     };
-    render_frames(s, &geometry, &sky, builder, preview, |pixels, samples| {
-        let colors = |direct| {
-            pixels
-                .iter()
-                .map(move |p| p.average(samples, direct) * s.exposure)
-        };
-        if samples == u64::from(s.samples) {
-            if let Some(path) = output {
-                crate::preview::save_png(colors(false), s.width, s.height, path)?;
+    render_scene(
+        s,
+        &geometry,
+        &sky,
+        &atlas,
+        builder,
+        preview,
+        |pixels, samples| {
+            let exposure = if (1..=3).contains(&aov) {
+                1.
+            } else {
+                s.exposure
+            };
+            let colors = |direct| {
+                pixels
+                    .iter()
+                    .map(move |p| p.average(samples, direct) * exposure)
+            };
+            if samples == u64::from(s.samples) {
+                if let Some(path) = output {
+                    crate::preview::save_png(colors(false), s.width, s.height, path, aov)?;
+                }
             }
-        }
-        if let Some(view) = &mut window {
-            let direct = view.direct;
-            view.update(colors(direct), samples)
-        } else {
-            Ok(false)
-        }
-    })
+            if let Some(view) = &mut window {
+                let direct = view.direct;
+                view.update(colors(direct), samples)
+            } else {
+                Ok(false)
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -322,9 +389,9 @@ mod tests {
                 color: Vec3::ZERO,
                 ior: 0.,
                 f82: Vec3::ZERO,
-                transmissive: 0,
+                kind: material::MATTE,
                 diffuse_roughness: 0.,
-                alpha: -1.,
+                alpha: 0.,
             },
         };
         let ray = Ray::new(Vec3::ZERO, -Vec3::Z, EPS, 2.);
@@ -378,7 +445,7 @@ mod reflection_tests {
             crate::scene::load(std::path::Path::new("../samples/cornellbox_mirror.usda"))?;
         let mirror = objects
             .iter()
-            .find(|o| o.material.alpha == 0.)
+            .find(|o| o.material.kind == material::METAL && o.material.alpha == 0.)
             .expect("USD mirror");
         assert!(mirror.radius > 0.);
         s.width = 1;
@@ -397,7 +464,7 @@ mod reflection_tests {
             color: Vec3::new(0.25, 0.5, 0.75),
             ior: 0.,
             f82: Vec3::ZERO,
-            transmissive: 0,
+            kind: material::METAL,
             diffuse_roughness: 0.,
             alpha: 0.,
         };
@@ -432,6 +499,8 @@ mod reflection_tests {
                     _ => {
                         s.sky_width = 1;
                         s.sky_height = 1;
+                        s.radius = -1.;
+                        s.sky_emission = s.emission;
                     }
                 }
                 render_frames(
@@ -474,7 +543,7 @@ mod reflection_tests {
                 color: white,
                 ior: 0.,
                 f82: Vec3::ZERO,
-                transmissive: 0,
+                kind: material::METAL,
                 diffuse_roughness: 0.,
                 alpha: 1.,
             },
@@ -493,6 +562,8 @@ mod reflection_tests {
         s.emission = white;
         s.sky_width = 1;
         s.sky_height = 1;
+        s.radius = -1.;
+        s.sky_emission = s.emission;
         for bounded in [0, 1] {
             s.bounded = bounded;
             render_frames(s, &[plane], &[white], Builder::Msah, false, |sums, n| {
@@ -507,7 +578,7 @@ mod reflection_tests {
         ))?;
         let matte = objects
             .iter()
-            .find(|o| o.radius > 0. && o.material.alpha < 0.)
+            .find(|o| o.radius > 0. && o.material.kind == material::MATTE)
             .unwrap();
         assert_eq!(matte.material.diffuse_roughness, 1.);
         let diffuse = Surface {
@@ -531,7 +602,9 @@ mod reflection_tests {
             crate::scene::load(std::path::Path::new("../samples/cornellbox_fresnel.usda"))?;
         let smooth = objects
             .iter()
-            .find(|o| o.radius > 0. && o.material.alpha == 0.)
+            .find(|o| {
+                o.radius > 0. && o.material.kind == material::DIELECTRIC && o.material.alpha == 0.
+            })
             .unwrap();
         assert_eq!(smooth.material.ior, 1.5);
         assert!(
@@ -562,6 +635,8 @@ mod reflection_tests {
         s.emission = Vec3::new(1., 1., 1.);
         s.sky_width = 1;
         s.sky_height = 1;
+        s.radius = -1.;
+        s.sky_emission = s.emission;
         for (cosine, expected) in [(1_f32, 0.04), (0.5, 0.08918671), (0.2, 0.338894)] {
             s.forward = Vec3::new((1. - cosine * cosine).sqrt(), 0., -cosine);
             s.lower_left = s.forward;
@@ -589,17 +664,21 @@ mod reflection_tests {
         ))?;
         let metal = objects
             .iter()
-            .find(|o| o.radius > 0. && o.material.ior == 0.)
+            .find(|o| o.radius > 0. && o.material.kind == material::METAL)
             .unwrap()
             .material;
         assert!(
             objects
                 .iter()
-                .any(|o| o.material.transmissive == 1 && o.material.ior == 1.5)
+                .any(|o| o.material.kind == material::GLASS && o.material.ior == 1.5)
         );
-        assert!(objects.iter().any(|o| o.material.transmissive == 0
-            && o.material.ior == 1.6
-            && (o.material.alpha - 0.0225).abs() < 1e-6));
+        assert!(
+            objects
+                .iter()
+                .any(|o| o.material.kind == material::DIELECTRIC
+                    && o.material.ior == 1.6
+                    && (o.material.alpha - 0.0225).abs() < 1e-6)
+        );
         // A smooth plane isolates F(view·normal) from GGX sampling.
         let plane = Surface {
             a: Vec3::new(-128., -128., -2.),
@@ -620,6 +699,8 @@ mod reflection_tests {
         s.emission = Vec3::new(1., 1., 1.);
         s.sky_width = 1;
         s.sky_height = 1;
+        s.radius = -1.;
+        s.sky_emission = s.emission;
         // Reference values from crust-core material/brdf.rs fresnel_f82_tint,
         // with F0=(0.9,0.55,0.25), tint=(0.94,0.82,0.68).
         for (c, expected) in [

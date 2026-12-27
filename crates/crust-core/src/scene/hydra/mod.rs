@@ -523,6 +523,7 @@ pub(in crate::scene) fn build_scene(
         // geometry — placed by an instance when it is placed more than once,
         // baked flat into the parent BVH when it is placed exactly once.
         caches: ImportCaches {
+            prefer_mtlx: destination == Destination::Snapshot,
             implicit: ImplicitPolicy::new(projection),
             motion: TransformMotion::new(
                 shutter.interval,
@@ -659,6 +660,15 @@ pub(in crate::scene) fn build_scene(
                 "Could not load asset {}",
                 path.display()
             ))));
+        }
+        use crate::WarningCode::*;
+        for w in warning_scope.finish() {
+            if matches!(
+                w.code,
+                MtlxIncomplete | MtlxUnusable
+            ) {
+                return Ok(Imported::Snapshot(Err(w.message)));
+            }
         }
         return Ok(Imported::Snapshot(super::snapshot::capture(
             &ctx.world,
@@ -1232,6 +1242,7 @@ fn subdiv_policy(
 /// be turned into kernel geometry exactly once, however many prims,
 /// instances or prototypes refer to it.
 pub(in crate::scene) struct ImportCaches<'a> {
+    prefer_mtlx: bool,
     /// Material path (memoized) → shared material.
     pub(in crate::scene) materials: MaterialCache,
     /// Distinct meshes by content + material. Holds each one's triangles
@@ -1360,6 +1371,7 @@ impl<'a> ImportCaches<'a> {
         library: Arc<crust_mtlx::Library>,
     ) -> Self {
         ImportCaches {
+            prefer_mtlx: false,
             materials: MaterialCache::new(library),
             meshes: MeshArena {
                 working,

@@ -15,6 +15,8 @@ fn main() -> Result<()> {
     let mut output = None;
     let mut spp = None;
     let mut bounded = None;
+    let mut aov = None;
+    let mut bake = None;
     let mut builder = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -28,6 +30,29 @@ fn main() -> Result<()> {
                     _ => return Err("--vndf expects bounded or cap".into()),
                 })
             }
+            "--aov" => {
+                aov =
+                    Some(match args.next().as_deref() {
+                        Some("beauty") => 0,
+                        Some("albedo") => 1,
+                        Some("normal") => 2,
+                        Some("uv") => 3,
+                        Some("diffuse") => 4,
+                        Some("specular") => 5,
+                        Some("direct") => 6,
+                        _ => return Err(
+                            "--aov expects beauty, albedo, normal, uv, diffuse, specular or direct"
+                                .into(),
+                        ),
+                    })
+            }
+            "--bake-size" => {
+                let n = args.next().ok_or("missing bake size")?.parse::<u32>()?;
+                if !(2..=4096).contains(&n) {
+                    return Err("--bake-size expects 2..4096".into());
+                }
+                bake = Some(n);
+            }
             "--bvh" => {
                 builder = Some(match args.next().as_deref() {
                     Some("msah") => renderer::Builder::Msah,
@@ -40,7 +65,7 @@ fn main() -> Result<()> {
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -56,7 +81,10 @@ fn main() -> Result<()> {
             spp,
             builder.unwrap_or_default(),
             bounded.unwrap_or(true),
+            aov.unwrap_or(0),
+            bake.unwrap_or(128),
         ),
+        _ if aov.is_some() || bake.is_some() => Err("--aov and --bake-size require -i".into()),
         _ if bounded.is_some() => Err("--vndf requires -i".into()),
         _ if builder.is_some() => Err("--bvh requires -i".into()),
         _ if output.is_some() || spp.is_some() => Err("--spp and --output require -i".into()),

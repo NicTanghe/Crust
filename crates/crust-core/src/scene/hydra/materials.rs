@@ -609,12 +609,17 @@ fn resolve_material_uncached(
         }
     }
 
+    // A GPU snapshot prioritizes the MaterialX graph over viewport fallbacks.
+    // Keep CPU context precedence unchanged.
+    let contexts = if caches.prefer_mtlx {
+        &["mtlx", "", "glslfx"][..]
+    } else {
+        SURFACE_RENDER_CONTEXTS
+    };
     // The surface terminal over the render contexts in preference order: the
     // first context that has one commits, and its node is the shader (none
     // when the terminal's source is no `Shader`, USD's invalid-shader result).
-    let Some((network, Some((shader, node)))) =
-        resolve(&src.networks, "surface", SURFACE_RENDER_CONTEXTS)
-    else {
+    let Some((network, Some((shader, node)))) = resolve(&src.networks, "surface", contexts) else {
         // The MaterialX case reaches here when the material prim itself
         // composed (a wrapper layer `over`s it, so the prim exists) but
         // its shader network lives in the unreadable `.mtlx`.

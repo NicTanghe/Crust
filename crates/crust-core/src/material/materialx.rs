@@ -343,6 +343,10 @@ fn run_at<R>(
 }
 
 impl Material for MtlxMaterial {
+    fn materialx_graph(&self) -> Option<(&Program, &Closures)> {
+        Some((&self.program, &self.closures))
+    }
+
     fn kind(&self) -> &'static str {
         "MaterialX"
     }

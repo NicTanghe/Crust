@@ -193,6 +193,11 @@ pub trait Material: Send + Sync {
         None
     }
 
+    /// Compiled pattern and closure graph for non-CPU backends.
+    fn materialx_graph(&self) -> Option<(&crust_mtlx::Program, &crust_mtlx::Closures)> {
+        None
+    }
+
     /// This material as a plain [`OpenPBR`], when it is one — the
     /// integrator's static fast path. Where [`Material::resolve`] says there is
     /// no per-hit work, a [`ShadingPoint`] over an `OpenPBR` queries it through

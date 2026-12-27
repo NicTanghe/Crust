@@ -11,9 +11,9 @@ fn tri(x: f32, y: f32, z: f32) -> Surface {
             color: a,
             ior: 0.,
             f82: Vec3::ZERO,
-            transmissive: 0,
+            kind: super::super::material::MATTE,
             diffuse_roughness: 0.,
-            alpha: -1.,
+            alpha: 0.,
         },
     }
 }

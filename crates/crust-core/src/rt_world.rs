@@ -962,6 +962,21 @@ impl WorldBuilder {
         t.plain = false;
     }
 
+    /// UVs in the same corner order as the flattened triangle buffer.
+    pub(crate) fn snapshot_uvs(&self, id: u32, count: usize) -> Option<Vec<[[f32; 2]; 3]>> {
+        let t = self.faces.get(self.at(id))?;
+        let uv = t.uv.as_ref()?;
+        (0..count)
+            .map(|i| {
+                let mut corners = uv.corner_uvs(i as u32)?;
+                if t.swapped {
+                    corners.swap(1, 2);
+                }
+                Some(corners)
+            })
+            .collect()
+    }
+
     /// Records the per-triangle UV table for a geometry, so hits on it report
     /// `primvars:st` coordinates and a tangent frame.
     ///

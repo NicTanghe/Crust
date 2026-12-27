@@ -17,8 +17,8 @@ mode selection until the RGB renderer is working.
 | EON rough diffuse and CLTC sampling | Implemented |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
 | Multiple scattering inside rough glass | Planned |
-| Material system | Partial OpenPBR support |
-| AOVs | Beauty and direct light available. Additional passes planned |
+| Material system | MaterialX subset, constant OpenPBR and preview materials |
+| AOVs | Beauty, direct, albedo, normal, UV, diffuse and specular |
 | Spectral rendering | After RGB validation |
 | Dispersion from wavelength-dependent refractive indices | Planned for the spectral renderer |
 
@@ -54,16 +54,16 @@ the scene before the top-level CPU BVH build. The [GPU adapter](src/scene.rs)
 packs that data into flat buffers. No sample-specific prim names are required.
 
 The initial subset covers static, non-instanced triangle meshes with flat
-normals, analytic spheres, matte, isotropic metal, clearcoat and dielectric materials, one light
-(round SphereLight, RectLight or DomeLight), a perspective pinhole camera and linear Rec.709.
+normals, analytic spheres, matte, isotropic metal, clearcoat and dielectric materials, one round SphereLight or RectLight
+with an optional DomeLight, or a dome alone, a perspective pinhole camera and linear Rec.709.
 The GPU traverses the same bounding volume hierarchy for camera, bounce and
 shadow rays. Shadow rays stop at the first blocker before the sampled light.
 The standard Cornell scene uses a lat-long EXR dome. The renderer samples
 the sky when a camera ray or scattered ray escapes the room.
 It does not importance sample bright spots in environment maps.
 The renderer does not implement CPU path guiding, adaptive sampling, motion
-blur, material textures, volumes, AOVs or arbitrary shader graphs. It uses a fixed
-ray offset suited to unit-scale geometry. PNG and preview share Reinhard
+blur, volumes or arbitrary shader graphs. It uses a fixed
+ray offset suited to unit-scale geometry. For lighting passes, PNG and preview share Reinhard
 tone mapping and sRGB encoding.
 
 With `--preview`, the window updates every eight samples and continues until
@@ -79,6 +79,69 @@ as light bounces off the ceiling and walls. Press **Esc** to close.
 The sample count and maximum depth come from USD. Use `--spp` to override
 the sample count. Current limits are 16,777,216 pixels, 1–4096 samples for
 a finite render and 1–32 surface bounces.
+
+## MaterialX and render passes
+
+```bash
+cargo oxide run -- -i ../samples/materialx_basic.usda --preview
+cargo oxide run -- -i ../samples/materialx_basic.usda --aov normal --spp 8 -o normal.png
+cargo oxide run -- -i ../samples/materialx_inline.usda --aov albedo --preview
+```
+
+The GPU importer prefers a bound MaterialX surface over the universal preview
+surface. The [inline sample](../samples/materialx_inline.usda) should show a
+mint sphere where the preview fallback would give red. The [external document
+sample](../samples/materialx_basic.usda) exercises UV tiles, image textures,
+normal maps, metal and lacquer.
+
+Crust's Rust MaterialX compiler reads the graph. The [host baker](src/renderer/mtlx/bake.rs)
+evaluates static UV patterns once at load time, using mesh `primvars:st` or
+spherical UVs. Set `--bake-size` to 2–4096 texels per tile edge (default 128).
+Doubling it quadruples texture storage. The parameter atlas is limited to
+512 MiB. Fine details can blur at low resolutions. Constant graphs need one
+sample per leaf. [CUDA shading](src/renderer/mtlx.rs) filters the parameters
+bilinearly, transforms tangent-space normals and samples the closure tree.
+
+Supported combinations include mix, add, multiply and approximate dielectric
+layers over diffuse or metal. Diffuse models include EON, Oren–Nayar and
+Burley. Isotropic GGX supports conductors and dielectric interfaces.
+A combined reflection/transmission dielectric is supported for closed glass.
+Separate transmission-only lobes, thin walls, cutouts, emissive materials,
+thin films, anisotropy, volumes, hair, sheen, subsurface and position- or
+view-dependent patterns are outside this subset.
+
+Choose one pass per run with `--aov`. Each can be previewed or saved as RGB PNG.
+
+| Pass | Output |
+|---|---|
+| `beauty` (default), `direct` | Full render or direct lighting |
+| `albedo` | Base colour diagnostic, sRGB encoded without exposure |
+| `normal` | World-space shading normal remapped from [−1, 1] to [0, 1] |
+| `uv` | Fractional MaterialX U and V in red and green |
+| `diffuse`, `specular` | Lighting split by first scattering event, with glass in specular |
+
+The last two passes exclude directly visible emitters and background.
+Combine contributions in linear space before tone mapping. Adding the two
+display PNGs will give an incorrect result. Mixed materials can need multiple
+samples even for the diagnostic passes.
+
+## Constant GPU materials
+
+[Material conversion and sampling](src/renderer/material.rs) handles four
+surface types. The USD importer resolves clearcoat over matte to a dielectric
+interface. The [path tracer](src/renderer/transport.rs) handles visibility,
+emitter hits, direct lighting and path continuation.
+
+| Surface | OpenPBR inputs | Sampling |
+|---|---|---|
+| Matte | `baseMetalness=0`, `specularWeight=0` | Lambert or EON |
+| Metal | `baseMetalness=1`, `specularWeight=1` | F82 mirror or rough GGX |
+| Opaque dielectric | `baseMetalness=0`, `specularWeight=1` | Fresnel reflection or diffuse base |
+| Glass | Dielectric with `transmissionWeight=1` | Fresnel reflection or transmission |
+
+After BVH construction, identical material records share a GPU table entry.
+A 32-bit index per primitive preserves the BVH's hit order. MaterialX also stores per-primitive UV data, closure nodes and baked parameters.
+Scenes with all unique materials pay for the extra index without saving space.
 
 ## Mirror reflections
 
@@ -110,9 +173,8 @@ Both sample the same height-correlated Smith–GGX reflection lobe.
 Specular paths sample the BRDF alone, so small emitters can remain noisy.
 
 Rough glass paths sample the full cap before choosing reflection or
-transmission. Current normals are geometric. Revisit [backfacing shading
-normals](https://gpuopen.com/download/Unbiased_VNDF_Sampling_for_Backfacing_Shading_Normals.pdf)
-when adding normal maps.
+transmission. Backfacing mapped normals fall back to the geometric normal.
+This approximation can affect grazing angles.
 
 ## Multiple-scattering compensation
 

@@ -1,0 +1,327 @@
+//! UV pattern values are baked by crust-mtlx. CUDA selects and shades the
+//! closure at each hit, including view-dependent reflection and refraction.
+use super::{
+    Material,
+    material::{DIELECTRIC, GLASS, MATTE, METAL, Scatter},
+    transport::{product, random},
+};
+use crate::vec3::Vec3;
+mod bake;
+
+pub(crate) const GRAPH: u32 = 16;
+const MIX: u32 = 10;
+const LAYER: u32 = 6;
+const MULTIPLY: u32 = 7;
+const ADD: u32 = 8;
+const EMPTY: u32 = 9;
+const WHITE: Vec3 = Vec3::new(1., 1., 1.);
+
+#[derive(Default)]
+pub(crate) struct Atlas {
+    pub charts: Vec<Chart>,
+    pub nodes: Vec<Node>,
+    pub values: Vec<Param>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, cuda_core::DeviceCopy)]
+pub(crate) struct Chart {
+    origin: Vec3,
+    du: Vec3,
+    dv: Vec3,
+    tangent: Vec3,
+    u: f32,
+    v: f32,
+    start_u: f32,
+    start_v: f32,
+    width: u32,
+    height: u32,
+    resolution: u32,
+    root: u32,
+    sphere: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, cuda_core::DeviceCopy)]
+pub(crate) struct Node {
+    kind: u32,
+    a: u32,
+    b: u32,
+    offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, cuda_core::DeviceCopy)]
+pub(crate) struct Param {
+    color: Vec3,
+    normal: Vec3,
+    f82: Vec3,
+    alpha: f32,
+    ior: f32,
+    weight: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Maps<'a> {
+    pub charts: &'a [Chart],
+    pub nodes: &'a [Node],
+    pub values: &'a [Param],
+}
+
+impl Param {
+    #[inline]
+    fn lerp(self, b: Self, t: f32) -> Self {
+        let s = 1. - t;
+        Self {
+            color: self.color * s + b.color * t,
+            normal: self.normal * s + b.normal * t,
+            f82: self.f82 * s + b.f82 * t,
+            alpha: self.alpha * s + b.alpha * t,
+            ior: self.ior * s + b.ior * t,
+            weight: self.weight * s + b.weight * t,
+        }
+    }
+}
+
+impl Chart {
+    #[inline]
+    fn coordinates(self, p: Vec3, n: Vec3) -> (f32, f32, Vec3) {
+        if self.sphere != 0 {
+            let t = Vec3::new(-n.z, 0., n.x);
+            return (
+                0.5 + n.z.atan2(n.x) / core::f32::consts::TAU,
+                0.5 + n.y.max(-1.).min(1.).asin() / core::f32::consts::PI,
+                if t.length_squared() > 1e-12 {
+                    t.normalize()
+                } else {
+                    Vec3::X
+                },
+            );
+        }
+        let d = p - self.origin;
+        (
+            self.u + self.du.dot(d),
+            self.v + self.dv.dot(d),
+            self.tangent,
+        )
+    }
+    #[inline]
+    fn read(self, values: &[Param], offset: u32, u: f32, v: f32) -> Param {
+        if self.resolution == 1 {
+            return values[offset as usize];
+        }
+        let x = ((u - self.start_u) * self.resolution as f32 - 0.5)
+            .max(0.)
+            .min((self.width - 1) as f32);
+        let y = ((v - self.start_v) * self.resolution as f32 - 0.5)
+            .max(0.)
+            .min((self.height - 1) as f32);
+        let i = x as u32;
+        let j = y as u32;
+        let a = offset + j * self.width;
+        let b = offset + (j + 1).min(self.height - 1) * self.width;
+        let k = (i + 1).min(self.width - 1);
+        let t = x - i as f32;
+        let top = values[(a + i) as usize].lerp(values[(a + k) as usize], t);
+        let bottom = values[(b + i) as usize].lerp(values[(b + k) as usize], t);
+        top.lerp(bottom, y - j as f32)
+    }
+}
+
+/// Keep geometric normals for offsets and hemisphere tests.
+#[inline]
+fn mapped(n: Vec3, t: Vec3, local: Vec3, view: Vec3) -> Vec3 {
+    if t.length_squared() < 1e-12 {
+        return n;
+    }
+    let v = t * local.x + n.cross(t) * local.y + n * local.z;
+    if v.dot(n) > 0. && v.dot(view) > 0. && v.length_squared() > 1e-12 {
+        v.normalize()
+    } else {
+        n
+    }
+}
+
+impl Maps<'_> {
+    #[inline]
+    pub(super) fn scatter(
+        self,
+        material: &mut Material,
+        hit: Vec3,
+        view: Vec3,
+        n: &mut Vec3,
+        exiting: bool,
+        bounded: bool,
+        mut weight: Vec3,
+        seed: &mut u32,
+        aov: u32,
+        debug: &mut Vec3,
+    ) -> Scatter {
+        let chart = self.charts[(material.kind - GRAPH) as usize];
+        let geom = *n;
+        let (u, v, t) = chart.coordinates(hit, if exiting { -geom } else { geom });
+        let mut id = chart.root;
+        let mut coat = 0.;
+        loop {
+            let node = self.nodes[id as usize];
+            if node.kind == EMPTY {
+                return Scatter::Absorbed;
+            }
+            if node.kind == ADD {
+                weight = weight * 2.;
+                id = if random(seed) < 0.5 { node.a } else { node.b };
+                continue;
+            }
+            if node.kind == LAYER {
+                let top = self.nodes[node.a as usize];
+                let p = chart.read(self.values, top.offset, u, v);
+                let shading = mapped(geom, t, p.normal, view);
+                // A partially covered interface passes uncovered paths unchanged.
+                if aov != 1 && aov != 2 && aov != 3 && (p.weight >= 1. || random(seed) < p.weight) {
+                    let interface = Material {
+                        kind: DIELECTRIC,
+                        ior: p.ior,
+                        alpha: p.alpha,
+                        color: Vec3::ZERO,
+                        f82: Vec3::ZERO,
+                        diffuse_roughness: 0.,
+                    };
+                    match interface.scatter(view, shading, exiting, bounded, weight, seed) {
+                        Scatter::Diffuse(w) => {
+                            weight = w;
+                            coat = p.ior;
+                        }
+                        Scatter::Specular {
+                            direction,
+                            weight: w,
+                        } => {
+                            return Scatter::Specular {
+                                direction,
+                                weight: product(w, p.color),
+                            };
+                        }
+                        Scatter::Absorbed => return Scatter::Absorbed,
+                    }
+                }
+                id = node.b;
+                continue;
+            }
+            let p = chart.read(self.values, node.offset, u, v);
+            if node.kind == MIX {
+                id = if random(seed) < p.weight {
+                    node.a
+                } else {
+                    node.b
+                };
+                continue;
+            }
+            if node.kind == MULTIPLY {
+                weight = product(weight, p.color);
+                id = node.a;
+                continue;
+            }
+            *n = mapped(geom, t, p.normal, view);
+            *material = Material {
+                kind: node.kind,
+                color: p.color,
+                alpha: p.alpha,
+                ior: if node.kind == MATTE
+                    || node.kind == super::material::OREN
+                    || node.kind == super::material::BURLEY
+                {
+                    coat
+                } else {
+                    p.ior
+                },
+                f82: p.f82,
+                diffuse_roughness: p.alpha,
+            };
+            if aov == 1 {
+                *debug = product(weight, p.color) * p.weight;
+            }
+            if aov == 2 {
+                *debug = (*n + WHITE) * 0.5;
+            }
+            if aov == 3 {
+                *debug = Vec3::new(u - u.floor(), v - v.floor(), 0.);
+            }
+            if aov >= 1 && aov <= 3 {
+                return Scatter::Absorbed;
+            }
+            weight = weight * p.weight;
+            if node.kind == DIELECTRIC {
+                material.color = Vec3::ZERO;
+                weight = product(weight, p.color);
+            }
+            return material.scatter(view, *n, exiting, bounded, weight, seed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Result,
+        renderer::{Builder, render_scene},
+        scene,
+    };
+    use std::path::Path;
+
+    fn render(path: &str, pass: u32) -> Result<Vec<Vec3>> {
+        let (mut s, objects, sky, maps) = scene::load_scene(Path::new(path), 64)?;
+        s.aov = pass;
+        s.width = 160;
+        s.height = if path.contains("inline") { 80 } else { 90 };
+        s.samples = 8;
+        let mut pixels = Vec::new();
+        render_scene(s, &objects, &sky, &maps, Builder::Msah, false, |sums, n| {
+            pixels = sums.iter().map(|p| p.average(n, false)).collect();
+            Ok(false)
+        })?;
+        assert!(pixels.iter().all(|p| p.length_squared().is_finite()));
+        Ok(pixels)
+    }
+
+    #[test]
+    fn inline_openpbr_wins_over_preview_fallback() -> Result<()> {
+        let p = render("../samples/materialx_inline.usda", 1)?;
+        let center = p[45 * 160 + 80];
+        assert!(
+            (center - Vec3::new(0.06, 0.6, 0.45)).length() < 1e-4,
+            "{center:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_graph_uv_tiles_normal_map_and_passes() -> Result<()> {
+        let file = "../samples/materialx_basic.usda";
+        let a = render(file, 1)?;
+        let left = 20 * 160 + 45;
+        let right = 20 * 160 + 102;
+        assert!(
+            a[left].x > a[left].z * 2. && a[right].z > a[right].x * 2.,
+            "{:?} {:?}",
+            a[left],
+            a[right]
+        );
+        let uv = render(file, 3)?;
+        assert!(uv[left].x < uv[left + 12].x && uv[left].y > uv[left + 12 * 160].y);
+        let normals = render(file, 2)?;
+        assert!(
+            normals[15 * 160..35 * 160]
+                .iter()
+                .any(|n| n.z > 0.9 && (n.x - 0.5).abs() > 0.03)
+        );
+        let beauty = render(file, 0)?;
+        let diffuse = render(file, 4)?;
+        let specular = render(file, 5)?;
+        assert!(specular.iter().any(|p| p.length_squared() > 0.01));
+        assert!(diffuse[left].x > 0.);
+        for i in [left, right, 72 * 160 + 35, 72 * 160 + 100] {
+            assert!((beauty[i] - diffuse[i] - specular[i]).length() < 1e-4);
+        }
+        Ok(())
+    }
+}

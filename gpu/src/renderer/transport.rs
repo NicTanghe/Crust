@@ -1,24 +1,17 @@
 //! RGB light transport for CUDA Oxide.
-use super::{World, compensation, eon, fresnel};
+use super::{
+    Material, World,
+    material::Scatter,
+    mtlx::{GRAPH, Maps},
+};
 use crate::{ray::Ray, vec3::Vec3};
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, cuda_core::DeviceCopy)]
-pub(crate) struct Material {
-    pub color: Vec3,
-    /// Negative for diffuse, zero for mirror, otherwise GGX roughness squared.
-    pub alpha: f32,
-    /// Air-to-dielectric IOR, zero for matte and metal.
-    pub ior: f32,
-    pub f82: Vec3,
-    pub transmissive: u32,
-    pub diffuse_roughness: f32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Settings {
     pub bounded: u32,
+    pub aov: u32,
+    pub sky_emission: Vec3,
     pub sky_width: u32,
     pub sky_height: u32,
     pub world_to_light: [Vec3; 3],
@@ -78,7 +71,7 @@ pub(super) fn sphere_distance(ray: Ray, center: Vec3, radius: f32) -> f32 {
 }
 
 #[inline]
-fn product(a: Vec3, b: Vec3) -> Vec3 {
+pub(super) fn product(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
 }
 
@@ -91,7 +84,7 @@ pub(super) fn random(seed: &mut u32) -> f32 {
 }
 
 #[inline]
-fn around(axis: Vec3, cos: f32, seed: &mut u32) -> Vec3 {
+pub(super) fn around(axis: Vec3, cos: f32, seed: &mut u32) -> Vec3 {
     let helper = if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let u = axis.cross(helper).normalize();
     let v = axis.cross(u);
@@ -126,11 +119,8 @@ fn illumination(
             return Vec3::ZERO;
         }
         let area = s.edge_u.cross(s.edge_v).length();
-        return product(
-            s.emission,
-            eon::evaluate(material.color, material.diffuse_roughness, view, n, wi),
-        ) * (receive * fresnel::escape(receive, material.ior) * emit * area
-            / (std::f32::consts::PI * d2));
+        return product(s.emission, material.diffuse(view, n, wi))
+            * (receive * material.escape(receive) * emit * area / (std::f32::consts::PI * d2));
     }
     let to_light = s.light - p;
     let d2 = to_light.length_squared();
@@ -153,10 +143,8 @@ fn illumination(
     if world.occluded(shadow) {
         Vec3::ZERO
     } else {
-        product(
-            s.emission,
-            eon::evaluate(material.color, material.diffuse_roughness, view, n, wi),
-        ) * (2. * span * cosine * fresnel::escape(cosine, material.ior))
+        product(s.emission, material.diffuse(view, n, wi))
+            * (2. * span * cosine * material.escape(cosine))
     }
 }
 
@@ -174,16 +162,18 @@ fn environment(s: Settings, sky: &[Vec3], direction: Vec3) -> Vec3 {
     };
     let y = ((v * s.sky_height as f32) as u32).min(s.sky_height - 1);
     product(
-        s.emission,
+        s.sky_emission,
         sky[y as usize * s.sky_width as usize + x as usize],
     )
 }
 
-#[inline]
+#[inline(always)]
 fn sample(
     i: u32,
     s: Settings,
     materials: &[Material],
+    material_ids: &[u32],
+    maps: Maps<'_>,
     world: &World<'_>,
     sky: &[Vec3],
     seed: &mut u32,
@@ -206,15 +196,9 @@ fn sample(
     for depth in 0..=s.depth {
         let mut normal = Vec3::ZERO;
         let id = world.closest(&mut ray, &mut normal);
-        if dome {
-            if id == u32::MAX {
-                result.beauty = product(weight, environment(s, sky, ray.direction));
-                if depth <= 1 {
-                    result.direct = result.beauty;
-                }
-                break;
-            }
-        } else {
+        let data_pass = s.aov >= 1 && s.aov <= 3;
+        let primary_light = depth == 0 && (data_pass || s.aov == 4 || s.aov == 5);
+        if s.radius >= 0. {
             // Light hits after a diffuse bounce are already covered by direct sampling.
             let light_t = if s.radius > 0. {
                 sphere_distance(ray, s.light, s.radius)
@@ -224,7 +208,10 @@ fn sample(
                 a.min(b)
             };
             if light_t >= ray.t_min && light_t < ray.t_max {
-                if count_emitter && (s.radius > 0. || s.light_normal.dot(ray.direction) < 0.) {
+                if !primary_light
+                    && count_emitter
+                    && (s.radius > 0. || s.light_normal.dot(ray.direction) < 0.)
+                {
                     let emission = product(weight, s.emission);
                     result.beauty = result.beauty + emission;
                     if depth <= 1 {
@@ -233,9 +220,16 @@ fn sample(
                 }
                 break;
             }
-            if id == u32::MAX {
-                break;
+        }
+        if id == u32::MAX {
+            if dome && !primary_light {
+                let env = product(weight, environment(s, sky, ray.direction));
+                result.beauty = result.beauty + env;
+                if depth <= 1 {
+                    result.direct = result.direct + env;
+                }
             }
+            break;
         }
         if depth == s.depth {
             break;
@@ -247,87 +241,68 @@ fn sample(
             normal = -normal;
         }
         let p = hit + normal * EPS;
-        let material = materials[id as usize];
+        let mut material = materials[material_ids[id as usize] as usize];
         let view = -ray.direction;
-        if material.transmissive != 0 {
-            let eta = if exiting {
-                1. / material.ior
-            } else {
-                material.ior
-            };
-            let (bounce, factor) = super::ggx::glass(view, normal, material.alpha, eta, seed);
-            if factor <= 0. {
-                break;
+        let geom = normal;
+        let mut debug = Vec3::ZERO;
+        let event = if material.kind >= GRAPH {
+            maps.scatter(
+                &mut material,
+                hit,
+                view,
+                &mut normal,
+                exiting,
+                s.bounded != 0,
+                weight,
+                seed,
+                s.aov,
+                &mut debug,
+            )
+        } else {
+            if s.aov == 1 {
+                debug = material.color;
             }
-            weight = weight * factor;
-            count_emitter = true;
-            let origin = if bounce.dot(normal) > 0. {
-                p
-            } else {
-                hit - normal * EPS
-            };
-            ray = Ray::new(origin, bounce, EPS, f32::INFINITY);
-            continue;
+            if s.aov == 2 {
+                debug = (normal + Vec3::new(1., 1., 1.)) * 0.5;
+            }
+            material.scatter(view, normal, exiting, s.bounded != 0, weight, seed)
+        };
+        if data_pass {
+            result.beauty = debug;
+            result.direct = debug;
+            break;
         }
-        let cos_v = view.dot(normal);
-        let dielectric = material.ior > 0.;
-        let fv = if dielectric {
-            fresnel::dielectric(cos_v, material.ior)
-        } else {
-            0.
-        };
-        // Choose one lobe. On rough surfaces the sampled facet can have
-        // different Fresnel, so retain support for both lobes at grazing.
-        let probability = if dielectric && material.alpha > 0. && material.ior != 1. {
-            fv.max(0.05).min(0.95)
-        } else {
-            fv
-        };
-        count_emitter = material.alpha >= 0. && (!dielectric || random(seed) < probability);
-        if count_emitter {
-            let (bounce, factor, facet_cos) = if material.alpha > 0. {
-                super::ggx::reflection(
-                    view,
-                    normal,
-                    material.alpha,
-                    s.bounded != 0,
-                    random(seed),
-                    random(seed),
-                )
-            } else {
-                (ray.direction.reflect(normal).normalize(), 1., cos_v)
-            };
-            if factor <= 0. {
-                break;
-            }
-            let loss = compensation::loss_ratio(material.alpha, cos_v);
-            if dielectric {
-                // For smooth dielectrics the Fresnel factor cancels the lobe probability.
-                if material.alpha > 0. {
-                    weight = weight
-                        * (factor
-                            * compensation::scale(
-                                fresnel::dielectric(facet_cos, material.ior),
-                                loss,
-                            )
-                            / probability);
+        match event {
+            Scatter::Absorbed => break,
+            Scatter::Specular {
+                direction,
+                weight: next,
+            } => {
+                if depth == 0 && s.aov == 4 {
+                    break;
                 }
-            } else {
-                weight = product(
-                    weight,
-                    compensation::metal(
-                        fresnel::metal(material.color, material.f82, facet_cos),
-                        loss,
-                    ),
-                ) * factor;
+                if material.kind != super::material::GLASS && direction.dot(geom) < 0. {
+                    break;
+                }
+                weight = next;
+                count_emitter = true;
+                let origin = if direction.dot(geom) >= 0. {
+                    p
+                } else {
+                    hit - geom * EPS
+                };
+                ray = Ray::new(origin, direction, EPS, f32::INFINITY);
+                continue;
             }
-            ray = Ray::new(p, bounce, EPS, f32::INFINITY);
-            continue;
+            Scatter::Diffuse(next) => {
+                if depth == 0 && s.aov == 5 {
+                    break;
+                }
+                weight = next;
+                count_emitter = false;
+            }
         }
-        if dielectric && material.alpha > 0. {
-            weight = weight * ((1. - fv) / (1. - probability));
-        }
-        if !dome {
+        if s.radius >= 0. {
             let direct = product(
                 weight,
                 illumination(p, normal, material, view, s, world, seed),
@@ -336,23 +311,19 @@ fn sample(
                 result.direct = direct;
             }
             result.beauty = result.beauty + direct;
-            if depth + 1 == s.depth {
+            if !dome && depth + 1 == s.depth {
                 break;
             }
         }
-        let r = material.diffuse_roughness;
-        let (bounce, ratio) = if r > 0. {
-            eon::sample(view, normal, r, random(seed), random(seed))
-        } else {
-            (around(normal, random(seed).sqrt(), seed), 1.)
-        };
-        let cosine = normal.dot(bounce);
-        if cosine <= 0. {
+        let (bounce, next) = material.sample_diffuse(view, normal, weight, seed);
+        if geom.dot(bounce) <= 0. || normal.dot(bounce) <= 0. {
             break;
         }
-        let diffuse = eon::evaluate(material.color, r, view, normal, bounce);
-        weight = product(weight, diffuse) * (ratio * fresnel::escape(cosine, material.ior));
+        weight = next;
         ray = Ray::new(p, bounce, EPS, f32::INFINITY);
+    }
+    if s.aov == 6 {
+        result.beauty = result.direct;
     }
     result
 }
@@ -375,6 +346,8 @@ pub(super) fn integrate(
     i: u32,
     s: Settings,
     materials: &[Material],
+    material_ids: &[u32],
+    maps: Maps<'_>,
     world: &World<'_>,
     sky: &[Vec3],
     start: u64,
@@ -388,7 +361,7 @@ pub(super) fn integrate(
     for k in start..end {
         let mut seed =
             i ^ (k as u32).wrapping_mul(0x9e3779b9) ^ ((k >> 32) as u32).wrapping_mul(0x85ebca6b);
-        let path = sample(i, s, materials, world, sky, &mut seed);
+        let path = sample(i, s, materials, material_ids, maps, world, sky, &mut seed);
         sum.beauty = sum.beauty + path.beauty;
         sum.direct = sum.direct + path.direct;
     }

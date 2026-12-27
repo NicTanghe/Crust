@@ -85,8 +85,12 @@ pub fn show_intervals(
     Ok(())
 }
 
-fn tone_map(p: crate::vec3::Vec3) -> u32 {
-    let channel = |v: f32| srgb8(v / (1. + v));
+fn encode_pass(p: crate::vec3::Vec3, pass: u32) -> u32 {
+    let channel = |v: f32| match pass {
+        1 => srgb8(v),
+        2 | 3 => (v.clamp(0., 1.) * 255.).round() as u32,
+        _ => srgb8(v / (1. + v)),
+    };
     channel(p.x) << 16 | channel(p.y) << 8 | channel(p.z)
 }
 
@@ -95,14 +99,17 @@ pub fn save_png(
     width: u32,
     height: u32,
     path: &str,
+    pass: u32,
 ) -> crate::Result<()> {
     let file = std::fs::File::create(path)?;
     let mut png = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     png.set_color(png::ColorType::Rgb);
-    png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    if pass != 2 && pass != 3 {
+        png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    }
     let mut writer = png.write_header()?;
     let bytes: Vec<_> = colors
-        .map(tone_map)
+        .map(|p| encode_pass(p, pass))
         .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, p as u8])
         .collect();
     writer.write_image_data(&bytes)?;
@@ -118,10 +125,11 @@ pub struct RenderWindow {
     name: String,
     pixels: Vec<u32>,
     pub direct: bool,
+    pass: u32,
 }
 
 impl RenderWindow {
-    pub fn new(width: u32, height: u32, name: String) -> crate::Result<Self> {
+    pub fn new(width: u32, height: u32, name: String, pass: u32) -> crate::Result<Self> {
         let (width, height) = (width as usize, height as usize);
         let mut window = Window::new(
             "Crust GPU | Starting…",
@@ -141,6 +149,7 @@ impl RenderWindow {
             name,
             pixels: Vec::with_capacity(width * height),
             direct: false,
+            pass,
         })
     }
 
@@ -150,19 +159,24 @@ impl RenderWindow {
         samples: u64,
     ) -> crate::Result<bool> {
         self.pixels.clear();
-        self.pixels.extend(colors.map(tone_map));
-        let mode = if self.direct {
+        self.pixels
+            .extend(colors.map(|p| encode_pass(p, self.pass)));
+        let mode = if self.pass != 0 {
+            [
+                "Beauty", "Albedo", "Normal", "UV", "Diffuse", "Specular", "Direct",
+            ][self.pass as usize]
+        } else if self.direct {
             "Direct only"
         } else {
             "Full RGB"
         };
         self.window.set_title(&format!(
-            "Crust GPU | {} | {samples} spp | {mode} | D toggle | Esc close",
+            "Crust GPU | {} | {samples} spp | {mode} | Esc close",
             self.name
         ));
         self.window
             .update_with_buffer(&self.pixels, self.width, self.height)?;
-        if self.window.is_key_pressed(Key::D, minifb::KeyRepeat::No) {
+        if self.pass == 0 && self.window.is_key_pressed(Key::D, minifb::KeyRepeat::No) {
             self.direct = !self.direct;
         }
         Ok(self.window.is_open() && !self.window.is_key_down(Key::Escape))

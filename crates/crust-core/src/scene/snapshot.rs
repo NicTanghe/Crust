@@ -21,6 +21,7 @@ pub struct SceneSnapshot {
     pub settings: RenderSettings,
     pub surfaces: Vec<Surface>,
     pub light: Emitter,
+    pub background: Option<Emitter>,
 }
 
 pub struct Pinhole {
@@ -35,6 +36,16 @@ pub struct Pinhole {
 
 pub struct Surface {
     pub geometry_id: u32,
+    pub material: Shading,
+    pub shape: Shape,
+}
+
+pub enum Shading {
+    Constant(Constant),
+    MaterialX(Box<(crust_mtlx::Program, crust_mtlx::Closures)>),
+}
+
+pub struct Constant {
     pub albedo: [f32; 3],
     pub diffuse_roughness: f32,
     /// None for matte, Some(0) for a smooth interface.
@@ -42,13 +53,13 @@ pub struct Surface {
     pub dielectric_ior: Option<f32>,
     pub metal_tint: [f32; 3],
     pub transmissive: bool,
-    pub shape: Shape,
 }
 
 pub enum Shape {
     Mesh {
         vertices: Vec<[f32; 3]>,
         indices: Vec<[u32; 3]>,
+        uvs: Option<Vec<[[f32; 2]; 3]>>,
     },
     Sphere {
         center: [f32; 3],
@@ -113,8 +124,9 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
             .type_name()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
+        let mut mtlx = false;
         match kind.as_str() {
-            "" | "Scope" | "Xform" | "Mesh" | "Sphere" | "Camera" | "Material"
+            "" | "Scope" | "Xform" | "NodeGraph" | "Mesh" | "Sphere" | "Camera" | "Material"
             | "RenderSettings" | "RenderProduct" | "RenderVar" | "SphereLight" | "RectLight"
             | "DomeLight" => {}
             "Shader" => {
@@ -123,7 +135,8 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
                     .get::<Token>()
                     .map_err(|e| e.to_string())?
                     .unwrap_or_default();
-                if !matches!(id.as_str(), "crust:openpbr" | "UsdPreviewSurface") {
+                mtlx = id.as_str().starts_with("ND_");
+                if !mtlx && !matches!(id.as_str(), "crust:openpbr" | "UsdPreviewSurface") {
                     return Err(format!("{path}: unsupported shader {id}"));
                 }
             }
@@ -166,7 +179,7 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
             {
                 return Err(format!("{path}: unsupported property {key}"));
             }
-            if kind.as_str() == "Shader" && key.starts_with("inputs:") {
+            if !mtlx && kind.as_str() == "Shader" && key.starts_with("inputs:") {
                 if prim
                     .attribute(name.clone())
                     .has_authored_connections()
@@ -230,15 +243,29 @@ pub(super) fn capture(
             .depth_interval()
             .ok_or_else(|| format!("{path}: unsupported clipping planes"))?,
     };
-    let light = match lights.lights() {
-        [LightKind::Dome(dome)] => Emitter {
-            radiance: dome.tint.to_array(),
-            shape: EmitterShape::Dome {
-                world_to_light: dome.world_to_light.to_cols_array_2d(),
-                map: dome.map.clone(),
-            },
-        },
-        [LightKind::Area(area)] => {
+    let mut background = None;
+    let mut area_light = None;
+    for light in lights.lights() {
+        match light {
+            LightKind::Dome(dome) if background.is_none() => {
+                background = Some(Emitter {
+                    radiance: dome.tint.to_array(),
+                    shape: EmitterShape::Dome {
+                        world_to_light: dome.world_to_light.to_cols_array_2d(),
+                        map: dome.map.clone(),
+                    },
+                })
+            }
+            LightKind::Area(area) if area_light.is_none() => area_light = Some(area),
+            _ => {
+                return Err(
+                    "Expected at most one DomeLight and one SphereLight or RectLight".into(),
+                );
+            }
+        }
+    }
+    let light = match area_light {
+        Some(area) => {
             if area.emitter().shaping().is_some() {
                 return Err("Shaped lights are unsupported".into());
             }
@@ -260,12 +287,9 @@ pub(super) fn capture(
                 shape,
             }
         }
-        _ => {
-            return Err(format!(
-                "Expected one DomeLight, SphereLight or RectLight, found {} lights",
-                lights.count()
-            ));
-        }
+        None => background
+            .take()
+            .ok_or("A dome or area light is required")?,
     };
     let mut surfaces = Vec::new();
     for (id, geom) in world.receivers() {
@@ -277,6 +301,32 @@ pub(super) fn capture(
             return Err(format!(
                 "Geometry {id}: selective ray visibility is unsupported"
             ));
+        }
+        let shape = match geom {
+            Geometry::Sphere { center, radius } => Shape::Sphere {
+                center: center.to_array(),
+                radius: *radius,
+            },
+            Geometry::TriangleMesh {
+                vertices, indices, ..
+            } => Shape::Mesh {
+                vertices: vertices.clone(),
+                indices: indices.clone(),
+                uvs: world.snapshot_uvs(id, indices.len()),
+            },
+            _ => {
+                return Err(format!(
+                    "Geometry {id}: expected static, non-instanced triangles or spheres"
+                ));
+            }
+        };
+        if let Some((program, closures)) = world.material(id).materialx_graph() {
+            surfaces.push(Surface {
+                geometry_id: id,
+                shape,
+                material: Shading::MaterialX(Box::new((program.clone(), closures.clone()))),
+            });
+            continue;
         }
         let m = world
             .material(id)
@@ -311,7 +361,9 @@ pub(super) fn capture(
             ));
         }
         if !(0.0..=1.0).contains(&m.base_diffuse_roughness) {
-            return Err(format!("Geometry {id}: baseDiffuseRoughness must be in [0,1]"));
+            return Err(format!(
+                "Geometry {id}: baseDiffuseRoughness must be in [0,1]"
+            ));
         }
         if !(specular || diffuse)
             || m.subsurface_weight != 0.
@@ -324,39 +376,24 @@ pub(super) fn capture(
                 "Geometry {id}: expected matte, isotropic metal or dielectric (baseMetalness 0 or 1, specularWeight 1, dielectric specularIor >= 1)"
             ));
         }
-        let shape = match geom {
-            Geometry::Sphere { center, radius } => Shape::Sphere {
-                center: center.to_array(),
-                radius: *radius,
-            },
-            Geometry::TriangleMesh {
-                vertices, indices, ..
-            } => Shape::Mesh {
-                vertices: vertices.clone(),
-                indices: indices.clone(),
-            },
-            _ => {
-                return Err(format!(
-                    "Geometry {id}: expected static, non-instanced triangles or spheres"
-                ));
-            }
-        };
         surfaces.push(Surface {
             geometry_id: id,
-            diffuse_roughness: m.base_diffuse_roughness,
-            specular_roughness: if coat {
-                Some(m.coat_roughness)
-            } else {
-                specular.then_some(m.specular_roughness)
-            },
-            dielectric_ior: if coat {
-                Some(m.coat_ior)
-            } else {
-                (specular && dielectric).then_some(m.specular_ior)
-            },
-            metal_tint: m.specular_color.to_array(),
-            transmissive: glass,
-            albedo: (m.base_weight * m.base_color).to_array(),
+            material: Shading::Constant(Constant {
+                diffuse_roughness: m.base_diffuse_roughness,
+                specular_roughness: if coat {
+                    Some(m.coat_roughness)
+                } else {
+                    specular.then_some(m.specular_roughness)
+                },
+                dielectric_ior: if coat {
+                    Some(m.coat_ior)
+                } else {
+                    (specular && dielectric).then_some(m.specular_ior)
+                },
+                metal_tint: m.specular_color.to_array(),
+                transmissive: glass,
+                albedo: (m.base_weight * m.base_color).to_array(),
+            }),
             shape,
         });
     }
@@ -365,5 +402,6 @@ pub(super) fn capture(
         settings: *settings,
         surfaces,
         light,
+        background,
     })
 }

@@ -1,17 +1,25 @@
 //! Convert a resolved Crust snapshot to the flat buffers the CUDA kernel reads.
 use crate::{
     Result,
-    renderer::{Settings, Surface},
+    renderer::{Material, Settings, Surface, mtlx::Atlas},
     vec3::Vec3,
 };
-use crust_core::snapshot::{self, EmitterShape, Shape};
+use crust_core::snapshot::{self, EmitterShape, Shading, Shape};
 use std::path::Path;
 
 fn vec3([x, y, z]: [f32; 3]) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
+#[cfg(test)]
 pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
+    let (s, g, sky, atlas) = load_scene(path, 128)?;
+    assert!(atlas.charts.is_empty());
+    Ok((s, g, sky))
+}
+
+pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec<Vec3>, Atlas)> {
+    let mut atlas = Atlas::default();
     let scene = snapshot::from_usd(path, &crust_assets::FileAssets::new())?;
     let (width, height) = scene.settings.get_dimensions();
     let samples = scene.settings.samples_per_pixel();
@@ -28,20 +36,23 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
     }
     let mut objects = Vec::new();
     for surface in scene.surfaces {
-        let material = crate::renderer::Material {
-            color: vec3(surface.albedo),
-            f82: crate::renderer::fresnel::coefficient(
-                vec3(surface.albedo),
-                vec3(surface.metal_tint),
-            ),
-            transmissive: surface.transmissive as u32,
-            diffuse_roughness: surface.diffuse_roughness,
-            ior: surface.dielectric_ior.unwrap_or(0.),
-            alpha: surface.specular_roughness.map_or(-1., |r| r * r),
+        let chart = match &surface.material {
+            Shading::Constant(_) => None,
+            Shading::MaterialX(graph) => {
+                Some(atlas.bake(&graph.0, &graph.1, &surface.shape, size)?)
+            }
+        };
+        let mut bind = |triangle| match &surface.material {
+            Shading::Constant(c) => Material::from(c),
+            Shading::MaterialX(_) => atlas.bind(chart.unwrap(), triangle),
         };
         let id = surface.geometry_id;
         match surface.shape {
-            Shape::Mesh { vertices, indices } => {
+            Shape::Mesh {
+                vertices,
+                indices,
+                uvs,
+            } => {
                 let vertex = |i: u32| {
                     vertices
                         .get(i as usize)
@@ -50,12 +61,15 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
                         .ok_or_else(|| format!("Geometry {id}: vertex {i} out of bounds"))
                 };
                 objects.try_reserve(indices.len())?;
-                for [i, j, k] in indices {
+                for (prim, [i, j, k]) in indices.into_iter().enumerate() {
                     let a = vertex(i)?;
+                    let b = vertex(j)?;
+                    let c = vertex(k)?;
+                    let material = bind(uvs.as_ref().map(|uv| ([a, b, c], uv[prim])));
                     objects.push(Surface {
                         a,
-                        b: vertex(j)?,
-                        c: vertex(k)?,
+                        b,
+                        c,
                         radius: 0.,
                         material,
                     });
@@ -65,7 +79,7 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
                 objects.push(Surface {
                     a: vec3(center),
                     radius,
-                    material,
+                    material: bind(None),
                     b: Vec3::ZERO,
                     c: Vec3::ZERO,
                 });
@@ -80,21 +94,24 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
     let mut sky_width = 0;
     let mut sky_height = 0;
     let mut world_to_light = [Vec3::X, Vec3::Y, Vec3::Z];
-    let (light, radius, edge_u, edge_v, light_normal) = match scene.light.shape {
-        EmitterShape::Dome {
-            map,
-            world_to_light: rotation,
-        } => {
-            world_to_light = rotation.map(vec3);
-            sky_width = 1;
-            sky_height = 1;
-            if let Some(map) = map {
-                sky_width = map.width().try_into()?;
-                sky_height = map.height().try_into()?;
-                sky = map.pixels().iter().map(|p| vec3(p.to_array())).collect();
-            }
-            (Vec3::ZERO, 0., Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
+    let dome = scene.background.as_ref().unwrap_or(&scene.light);
+    let sky_emission = vec3(dome.radiance);
+    if let EmitterShape::Dome {
+        map,
+        world_to_light: rotation,
+    } = &dome.shape
+    {
+        world_to_light = rotation.map(vec3);
+        sky_width = 1;
+        sky_height = 1;
+        if let Some(map) = map {
+            sky_width = map.width().try_into()?;
+            sky_height = map.height().try_into()?;
+            sky = map.pixels().iter().map(|p| vec3(p.to_array())).collect();
         }
+    }
+    let (light, radius, edge_u, edge_v, light_normal) = match scene.light.shape {
+        EmitterShape::Dome { .. } => (Vec3::ZERO, -1., Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
         EmitterShape::Sphere { center, radius } => {
             (vec3(center), radius, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
         }
@@ -109,6 +126,8 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
     Ok((
         Settings {
             bounded: 1,
+            aov: 0,
+            sky_emission,
             sky_width,
             sky_height,
             world_to_light,
@@ -133,5 +152,6 @@ pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
         },
         objects,
         sky,
+        atlas,
     ))
 }

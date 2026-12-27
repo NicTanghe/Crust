@@ -883,7 +883,11 @@ pub(super) fn flatten_meshes(
         if p.l2w_end.is_some() {
             return Err(format!("Geometry {}: animated mesh", p.geom_id));
         }
-        let geom = meshes.slots[p.slot as usize]
+        let slot = &meshes.slots[p.slot as usize];
+        if let Some(map) = &slot.uvs {
+            world.set_uv_map(p.geom_id, map.clone(), p.l2w.matrix3.determinant() < 0.);
+        }
+        let geom = slot
             .local
             .as_ref()
             .ok_or_else(|| format!("Geometry {}: unavailable local mesh", p.geom_id))?;
