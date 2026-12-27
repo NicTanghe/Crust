@@ -180,10 +180,10 @@ const UNIFORM_SPHERE_PDF: PdfSolidAngle = PdfSolidAngle::from_measure(1.0 / (4.0
 /// world transform, cached once.
 #[derive(Clone)]
 pub struct DomeLight {
-    pub(super) tint: Vec3A,
-    pub(super) map: Option<Arc<EnvironmentMap>>,
+    pub(crate) tint: Vec3A,
+    pub(crate) map: Option<Arc<EnvironmentMap>>,
     /// World → dome-local rotation.
-    pub(super) world_to_light: Mat3A,
+    pub(crate) world_to_light: Mat3A,
     /// Dome-local → world rotation.
     pub(super) light_to_world: Mat3A,
 }

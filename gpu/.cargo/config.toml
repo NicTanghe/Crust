@@ -1,2 +1,4 @@
 [env]
 RUSTC_BOOTSTRAP = "1"
+# Keep generated PTX and intermediate LLVM files with the build artifacts.
+CUDA_OXIDE_PTX_DIR = { value = "target/oxide", relative = true }

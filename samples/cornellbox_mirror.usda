@@ -1,0 +1,63 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    subLayers = [@cornellbox_guided.usda@]
+    doc = "Perfect mirror and matte spheres in the Cornell room. The exposed ceiling light should be visible in the mirror."
+)
+
+over "World"
+{
+    over "Cam"
+    {
+        double3 xformOp:translate = (0, 1.35, 1.92)
+        float focalLength = 21
+    }
+
+    over "Materials"
+    {
+        def Material "mirror"
+        {
+            token outputs:surface.connect = </World/Materials/mirror/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.96, 0.96, 0.96)
+                float inputs:baseMetalness = 1
+                float inputs:specularWeight = 1
+                float inputs:specularRoughness = 0
+                token outputs:surface
+            }
+        }
+    }
+
+    over "Contents"
+    {
+        over "small_sphere"
+        {
+            double3 xformOp:translate = (0.9, 0.5, -0.1)
+        }
+        over "big_sphere"
+        {
+            double radius = 0.92
+            double3 xformOp:translate = (-0.62, 0.92, -0.5)
+            rel material:binding = </World/Materials/mirror>
+        }
+    }
+
+    over "Box"
+    {
+        over "light_shroud" (active = false) {}
+    }
+    over "CeilingLight"
+    {
+        color3f inputs:color = (24, 24, 24)
+    }
+}
+over "Render"
+{
+    over "settings"
+    {
+        bool crust:pathGuiding = false
+    }
+}

@@ -873,6 +873,32 @@ pub(in crate::scene) fn place_mesh_source(
     false
 }
 
+/// Flatten even repeated meshes for static backends without instance traversal.
+pub(super) fn flatten_meshes(
+    world: &mut WorldBuilder,
+    meshes: &MeshArena,
+    pending: Vec<MeshPlacement>,
+) -> Result<(), String> {
+    for p in pending {
+        if p.l2w_end.is_some() {
+            return Err(format!("Geometry {}: animated mesh", p.geom_id));
+        }
+        let geom = meshes.slots[p.slot as usize]
+            .local
+            .as_ref()
+            .ok_or_else(|| format!("Geometry {}: unavailable local mesh", p.geom_id))?;
+        world.set_geometry(
+            p.geom_id,
+            Geometry::TriangleMesh {
+                vertices: bake_verts(&geom.verts, &p.l2w),
+                indices: bake_indices(geom.tris.clone(), &p.l2w),
+                normals: None,
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Turns the deferred [`MeshPlacement`]s into real geometry, now that every
 /// mesh's placement count is final.
 ///

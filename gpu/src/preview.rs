@@ -90,13 +90,14 @@ fn tone_map(p: crate::vec3::Vec3) -> u32 {
     channel(p.x) << 16 | channel(p.y) << 8 | channel(p.z)
 }
 
-pub fn save_cornell(
+pub fn save_png(
     colors: impl Iterator<Item = crate::vec3::Vec3>,
-    size: u32,
+    width: u32,
+    height: u32,
     path: &str,
 ) -> crate::Result<()> {
     let file = std::fs::File::create(path)?;
-    let mut png = png::Encoder::new(std::io::BufWriter::new(file), size, size);
+    let mut png = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     png.set_color(png::ColorType::Rgb);
     png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     let mut writer = png.write_header()?;
@@ -110,20 +111,22 @@ pub fn save_cornell(
     Ok(())
 }
 
-pub struct CornellWindow {
+pub struct RenderWindow {
     window: Window,
-    size: usize,
+    width: usize,
+    height: usize,
+    name: String,
     pixels: Vec<u32>,
     pub direct: bool,
 }
 
-impl CornellWindow {
-    pub fn new(size: u32) -> crate::Result<Self> {
-        let size = size as usize;
+impl RenderWindow {
+    pub fn new(width: u32, height: u32, name: String) -> crate::Result<Self> {
+        let (width, height) = (width as usize, height as usize);
         let mut window = Window::new(
-            "Crust GPU | Cornell | Starting…",
-            size,
-            size,
+            "Crust GPU | Starting…",
+            width,
+            height,
             WindowOptions {
                 resize: true,
                 scale_mode: minifb::ScaleMode::AspectRatioStretch,
@@ -133,8 +136,10 @@ impl CornellWindow {
         window.set_target_fps(60);
         Ok(Self {
             window,
-            size,
-            pixels: Vec::with_capacity(size * size),
+            width,
+            height,
+            name,
+            pixels: Vec::with_capacity(width * height),
             direct: false,
         })
     }
@@ -149,13 +154,14 @@ impl CornellWindow {
         let mode = if self.direct {
             "Direct only"
         } else {
-            "Diffuse"
+            "Full RGB"
         };
         self.window.set_title(&format!(
-            "Crust GPU | Cornell | {samples} spp | {mode} | D toggle | Esc close"
+            "Crust GPU | {} | {samples} spp | {mode} | D toggle | Esc close",
+            self.name
         ));
         self.window
-            .update_with_buffer(&self.pixels, self.size, self.size)?;
+            .update_with_buffer(&self.pixels, self.width, self.height)?;
         if self.window.is_key_pressed(Key::D, minifb::KeyRepeat::No) {
             self.direct = !self.direct;
         }

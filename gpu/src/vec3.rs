@@ -51,6 +51,12 @@ impl Vec3 {
         self * (1.0 / self.length())
     }
 
+    /// Reflect an incident direction about a unit surface normal.
+    #[inline]
+    pub fn reflect(self, normal: Self) -> Self {
+        self - normal * (2.0 * self.dot(normal))
+    }
+
     /// Reject degenerate geometry before using its normal for shading.
     #[inline]
     pub fn try_normalize(self) -> Option<Self> {
@@ -96,5 +102,20 @@ impl core::ops::Neg for Vec3 {
     #[inline]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y, -self.z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reflection_preserves_tangent_and_reverses_normal() {
+        let v = Vec3::new(0.6, -0.8, 0.);
+        assert_eq!(v.reflect(Vec3::Y), Vec3::new(0.6, 0.8, 0.));
+        let n = Vec3::new(-2., 1., 3.).normalize();
+        let reflected = v.reflect(n);
+        assert!((reflected.reflect(n) - v).length() < 1e-6);
+        assert!((reflected.dot(n) + v.dot(n)).abs() < 1e-6);
+        assert!((reflected.length() - 1.).abs() < 1e-6);
     }
 }

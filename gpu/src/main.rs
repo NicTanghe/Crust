@@ -1,6 +1,7 @@
-mod examples;
 mod gradient;
 mod intervals;
+mod renderer;
+mod scene;
 #[cfg(test)]
 mod tests;
 
@@ -10,32 +11,55 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut preview = false;
     let mut intervals = false;
-    let mut example = None;
+    let mut input = None;
     let mut output = None;
     let mut spp = None;
+    let mut bounded = None;
+    let mut builder = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--intervals" => intervals = true,
-            "--example" => example = Some(args.next().ok_or("missing example name")?),
+            "-i" | "--input" => input = Some(args.next().ok_or("missing USD path")?),
             "--spp" => spp = Some(args.next().ok_or("missing sample count")?.parse::<u32>()?),
+            "--vndf" => {
+                bounded = Some(match args.next().as_deref() {
+                    Some("bounded") => true,
+                    Some("cap") => false,
+                    _ => return Err("--vndf expects bounded or cap".into()),
+                })
+            }
+            "--bvh" => {
+                builder = Some(match args.next().as_deref() {
+                    Some("msah") => renderer::Builder::Msah,
+                    Some("greedy") => renderer::Builder::Greedy,
+                    Some("unmerged") => renderer::Builder::Unmerged,
+                    _ => return Err("--bvh expects msah, greedy or unmerged".into()),
+                })
+            }
             "--preview" => preview = true,
-            "--output" => output = Some(args.next().ok_or("missing PNG path")?),
+            "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- [--intervals | --example cornell] [--preview] [--spp N] [--output image.png]\nDefault: gradient. --spp and --output are for Cornell only.\nCornell preview runs until closed. --spp sets the PNG snapshot or headless render count."
+                    "cargo oxide run -- -i scene.usda [--preview] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    match (example.as_deref(), intervals) {
-        (Some(_), true) => Err("choose --intervals or --example".into()),
-        (Some("cornell"), _) => examples::cornell(preview, output.as_deref(), spp),
-        (Some(name), _) => Err(format!("unknown example {name}").into()),
-        _ if output.is_some() || spp.is_some() => {
-            Err("--spp and --output require --example cornell".into())
-        }
+    match (input, intervals) {
+        (Some(_), true) => Err("choose --intervals or -i".into()),
+        (Some(path), false) => renderer::run(
+            std::path::Path::new(&path),
+            preview,
+            output.as_deref(),
+            spp,
+            builder.unwrap_or_default(),
+            bounded.unwrap_or(true),
+        ),
+        _ if bounded.is_some() => Err("--vndf requires -i".into()),
+        _ if builder.is_some() => Err("--bvh requires -i".into()),
+        _ if output.is_some() || spp.is_some() => Err("--spp and --output require -i".into()),
         (_, true) => intervals::run(preview),
         _ => gradient::run(preview),
     }

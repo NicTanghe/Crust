@@ -128,6 +128,7 @@ pub use ray::{
 pub use rt_world::{FaceMap, FanSlice, SubFace, UvMap, World, WorldBuilder, WorldHit, tangent_of};
 pub use sampler::SamplerKind;
 pub use scene::Scene;
+pub use scene::snapshot;
 pub use strands::{CurveHit, StrandSpan, StrandTable, StrandValues};
 /// The implicit-shape tessellators, exposed for `tests/geomutil_oracle.rs`
 /// only: not a supported API.

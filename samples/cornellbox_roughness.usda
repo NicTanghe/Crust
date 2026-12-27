@@ -1,0 +1,74 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    subLayers = [@cornellbox_mirror.usda@]
+    doc = "Identical metal spheres with roughness 0, 0.35 and 0.8 from left to right."
+)
+
+over "World"
+{
+    over "Cam"
+    {
+        double3 xformOp:translate = (0, 0.68, 1.92)
+        float focalLength = 29
+    }
+
+    over "Materials"
+    {
+        def Material "polished"
+        {
+            token outputs:surface.connect = </World/Materials/polished/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.96, 0.96, 0.96)
+                float inputs:baseMetalness = 1
+                float inputs:specularWeight = 1
+                float inputs:specularRoughness = 0.35
+                token outputs:surface
+            }
+        }
+        def Material "rough"
+        {
+            token outputs:surface.connect = </World/Materials/rough/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.96, 0.96, 0.96)
+                float inputs:baseMetalness = 1
+                float inputs:specularWeight = 1
+                float inputs:specularRoughness = 0.8
+                token outputs:surface
+            }
+        }
+    }
+    over "Contents"
+    {
+        over "big_sphere"
+        {
+            double radius = 0.55
+            double3 xformOp:translate = (-1.18, 0.55, -0.65)
+        }
+        over "small_sphere"
+        {
+            double radius = 0.55
+            double3 xformOp:translate = (0, 0.55, -0.65)
+            rel material:binding = </World/Materials/polished>
+        }
+        def Sphere "rough_sphere" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.55
+            double3 xformOp:translate = (1.18, 0.55, -0.65)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/rough>
+        }
+    }
+}
+over "Render"
+{
+    over "settings"
+    {
+        int2 resolution = (768, 384)
+    }
+}

@@ -141,6 +141,7 @@ impl Scene {
 
 mod displace;
 mod hydra;
+pub mod snapshot;
 mod subdiv;
 mod tessellate;
 mod usd_import;

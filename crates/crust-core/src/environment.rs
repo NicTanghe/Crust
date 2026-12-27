@@ -86,6 +86,10 @@ impl EnvironmentMap {
         })
     }
 
+    pub fn pixels(&self) -> &[Vec3A] {
+        &self.pixels
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }

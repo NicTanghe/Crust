@@ -432,6 +432,39 @@ pub(in crate::scene) fn commit_scene(
     options: &crate::UsdImportOptions,
     valid: ValidOptions,
 ) -> Result<Scene, crate::Error> {
+    Ok(build_scene(holder, commit, assets, options, valid, Destination::Cpu)?.into_cpu())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::scene) enum Destination {
+    Cpu,
+    Snapshot,
+}
+
+// Keep the ordinary Scene inline, as it was before introducing the export path.
+#[allow(clippy::large_enum_variant)]
+pub(in crate::scene) enum Imported {
+    Cpu(Scene),
+    Snapshot(Result<super::snapshot::SceneSnapshot, String>),
+}
+
+impl Imported {
+    pub(in crate::scene) fn into_cpu(self) -> Scene {
+        match self {
+            Self::Cpu(scene) => scene,
+            Self::Snapshot(_) => unreachable!("CPU destination"),
+        }
+    }
+}
+
+pub(in crate::scene) fn build_scene(
+    holder: Holder<'_>,
+    commit: Commit<'_>,
+    assets: &dyn AssetLoader,
+    options: &crate::UsdImportOptions,
+    valid: ValidOptions,
+    destination: Destination,
+) -> Result<Imported, crate::Error> {
     let Commit {
         facts,
         path,
@@ -616,8 +649,28 @@ pub(in crate::scene) fn commit_scene(
     }
 
     let pending = std::mem::take(&mut ctx.pending_meshes);
-    flush_meshes(&mut ctx.world, &mut ctx.caches.meshes, pending);
 
+    if destination == Destination::Snapshot {
+        if let Err(reason) = mesh::flatten_meshes(&mut ctx.world, &ctx.caches.meshes, pending) {
+            return Ok(Imported::Snapshot(Err(reason)));
+        }
+        if let Some(path) = ctx.caches.failed_assets.iter().next() {
+            return Ok(Imported::Snapshot(Err(format!(
+                "Could not load asset {}",
+                path.display()
+            ))));
+        }
+        return Ok(Imported::Snapshot(super::snapshot::capture(
+            &ctx.world,
+            &camera,
+            &ctx.lights,
+            &settings,
+            working,
+            !ctx.volumes.is_empty(),
+            camera_path.as_deref(),
+        )));
+    }
+    flush_meshes(&mut ctx.world, &mut ctx.caches.meshes, pending);
     let commit_start = Instant::now();
     let committed = ctx.world.commit();
     let commit_elapsed = commit_start.elapsed();
@@ -690,7 +743,7 @@ pub(in crate::scene) fn commit_scene(
         layer_stack: Vec::new(),
         invisible_overrides: None,
     };
-    Ok(scene)
+    Ok(Imported::Cpu(scene))
 }
 
 /// Hides every light at infinity from the camera when the settings'

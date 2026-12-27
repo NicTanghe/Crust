@@ -105,6 +105,16 @@ pub(in crate::scene) fn load_scene_with(
     options: &crate::UsdImportOptions,
     tweaks: Tweaks,
 ) -> Result<Scene, crate::Error> {
+    Ok(import(path, assets, options, tweaks, hydra::Destination::Cpu)?.into_cpu())
+}
+
+pub(super) fn import(
+    path: &Path,
+    assets: &dyn AssetLoader,
+    options: &crate::UsdImportOptions,
+    tweaks: Tweaks,
+    destination: hydra::Destination,
+) -> Result<hydra::Imported, crate::Error> {
     let valid = hydra::ValidOptions::check(options)?;
     // Every coded warning this import raises, on this thread, is recorded
     // here and handed back on the scene.
@@ -118,6 +128,11 @@ pub(in crate::scene) fn load_scene_with(
     // One stage, payloads loaded, read through Moho (design D4).
     let open_start = Instant::now();
     let stage = open_stage(path, path_str)?;
+    if destination == hydra::Destination::Snapshot
+        && let Err(reason) = super::snapshot::check_authored(&stage)
+    {
+        return Ok(hydra::Imported::Snapshot(Err(reason)));
+    }
     let checks_elapsed = options.stage_checks.then(|| {
         let started = Instant::now();
         stage_facts::stage_checks(&stage);
@@ -140,7 +155,7 @@ pub(in crate::scene) fn load_scene_with(
     };
     delegate.update();
     let keep = options.skip_stage_teardown;
-    let mut scene = hydra::commit_scene(
+    let mut result = hydra::build_scene(
         hydra::Holder::Batch {
             delegate,
             release: Box::new(move || release_stage(stage, keep)),
@@ -156,10 +171,13 @@ pub(in crate::scene) fn load_scene_with(
         assets,
         options,
         valid,
+        destination,
     )?;
-    scene.source.layer_stack = layer_stack;
-    scene.source.invisible_overrides = Some(invisible_overrides);
-    Ok(scene)
+    if let hydra::Imported::Cpu(scene) = &mut result {
+        scene.source.layer_stack = layer_stack;
+        scene.source.invisible_overrides = Some(invisible_overrides);
+    }
+    Ok(result)
 }
 
 /// `Stage::prim` for a path that is already an `sdf::Path`.

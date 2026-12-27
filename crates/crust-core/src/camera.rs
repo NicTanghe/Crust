@@ -264,6 +264,17 @@ impl Camera {
         Camera { clip, ..self }
     }
 
+    /// Camera-space depth bounds, if no arbitrary clipping planes are required.
+    pub(crate) fn depth_interval(&self) -> Option<[f32; 2]> {
+        let eye = self.origin.extend(1.0);
+        (self.clip.count == 0).then(|| {
+            [
+                self.clip.near.map_or(0.0, |p| -p.dot(eye)),
+                self.clip.far.map_or(f32::INFINITY, |p| p.dot(eye)),
+            ]
+        })
+    }
+
     /// What the tracer tests the camera segment's hits against; `None` when
     /// the camera does not clip, the usual case.
     pub(crate) fn hit_clip(&self) -> Option<&CameraClip> {

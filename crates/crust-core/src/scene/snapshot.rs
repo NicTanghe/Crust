@@ -1,0 +1,322 @@
+//! Static RGB scene data for backends that build their own acceleration structure.
+//! Coordinates and radiance are resolved by the normal scene import, in world space
+//! and linear Rec.709 respectively. No device or renderer-specific handles escape.
+use super::{hydra, usd_import};
+use crate::{
+    camera::Camera,
+    color::Space,
+    light::{AreaShape, LightKind, LightList},
+    rt_world::WorldBuilder,
+    tracer::RenderSettings,
+};
+use crust_rt::{Geometry, RayMask};
+use moho::openusd::{
+    tf::Token,
+    usd::{PrimPredicate, Stage},
+};
+use std::path::Path;
+
+pub struct SceneSnapshot {
+    pub camera: Pinhole,
+    pub settings: RenderSettings,
+    pub surfaces: Vec<Surface>,
+    pub light: Emitter,
+}
+
+pub struct Pinhole {
+    pub eye: [f32; 3],
+    /// Offset from the eye to the lower left of the film.
+    pub lower_left: [f32; 3],
+    pub horizontal: [f32; 3],
+    pub vertical: [f32; 3],
+    pub forward: [f32; 3],
+    pub clipping: [f32; 2],
+}
+
+pub struct Surface {
+    pub geometry_id: u32,
+    pub albedo: [f32; 3],
+    /// None for diffuse, Some(0) for a perfect mirror.
+    pub metal_roughness: Option<f32>,
+    pub shape: Shape,
+}
+
+pub enum Shape {
+    Mesh {
+        vertices: Vec<[f32; 3]>,
+        indices: Vec<[u32; 3]>,
+    },
+    Sphere {
+        center: [f32; 3],
+        radius: f32,
+    },
+}
+
+pub struct Emitter {
+    pub radiance: [f32; 3],
+    pub shape: EmitterShape,
+}
+
+pub enum EmitterShape {
+    Dome {
+        world_to_light: [[f32; 3]; 3],
+        map: Option<std::sync::Arc<crate::environment::EnvironmentMap>>,
+    },
+    Sphere {
+        center: [f32; 3],
+        radius: f32,
+    },
+    Rect {
+        origin: [f32; 3],
+        u: [f32; 3],
+        v: [f32; 3],
+        normal: [f32; 3],
+    },
+}
+
+/// Resolve a static USD scene, stopping before the CPU's top-level BVH build.
+pub fn from_usd(
+    path: &Path,
+    assets: &dyn super::AssetLoader,
+) -> Result<SceneSnapshot, Box<dyn std::error::Error>> {
+    match usd_import::import(
+        path,
+        assets,
+        &crate::UsdImportOptions::default(),
+        usd_import::Tweaks::default(),
+        hydra::Destination::Snapshot,
+    )? {
+        hydra::Imported::Snapshot(result) => Ok(result?),
+        hydra::Imported::Cpu(_) => unreachable!("snapshot destination"),
+    }
+}
+
+// Inspect authored features before the CPU importer can substitute fallback
+// materials or drop a light. This is intentionally a small, explicit subset.
+pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
+    let mut paths = Vec::new();
+    stage
+        .traverse(PrimPredicate::DEFAULT, |p| paths.push(p.clone()))
+        .map_err(|e| e.to_string())?;
+    for path in paths {
+        let prim = usd_import::prim_at(stage, path.clone());
+        if prim.is_instance().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "{path}: instances are unsupported by static RGB export"
+            ));
+        }
+        let kind = prim
+            .type_name()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        match kind.as_str() {
+            "" | "Scope" | "Xform" | "Mesh" | "Sphere" | "Camera" | "Material"
+            | "RenderSettings" | "RenderProduct" | "RenderVar" | "SphereLight" | "RectLight"
+            | "DomeLight" => {}
+            "Shader" => {
+                let id = prim
+                    .attribute("info:id")
+                    .get::<Token>()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                if !matches!(id.as_str(), "crust:openpbr" | "UsdPreviewSurface") {
+                    return Err(format!("{path}: unsupported shader {id}"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{path}: unsupported prim type {kind} for static RGB export"
+                ));
+            }
+        }
+        for name in prim.authored_property_names().map_err(|e| e.to_string())? {
+            let key = name.as_str();
+            if prim
+                .attribute(name.clone())
+                .num_time_samples()
+                .map_err(|e| e.to_string())?
+                > 0
+            {
+                return Err(format!(
+                    "{path}: time-sampled {key} requires animation support"
+                ));
+            }
+            if kind.as_str() == "DomeLight" && key == "inputs:texture:format" {
+                let format = prim
+                    .attribute(name.clone())
+                    .get::<Token>()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                if !matches!(format.as_str(), "latlong" | "automatic") {
+                    return Err(format!("{path}: unsupported dome format {format}"));
+                }
+            }
+            if key.starts_with("collection:lightLink")
+                || key.starts_with("collection:shadowLink")
+                || key.starts_with("inputs:shaping:")
+                || (key.starts_with("inputs:texture:")
+                    && !(kind.as_str() == "DomeLight"
+                        && matches!(key, "inputs:texture:file" | "inputs:texture:format")))
+                || key == "primvars:displayColor"
+                || key == "primvars:displayOpacity"
+            {
+                return Err(format!("{path}: unsupported property {key}"));
+            }
+            if kind.as_str() == "Shader" && key.starts_with("inputs:") {
+                if prim
+                    .attribute(name.clone())
+                    .has_authored_connections()
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(format!(
+                        "{path}: connected input {key} requires texture or shader evaluation"
+                    ));
+                }
+                if !matches!(
+                    key,
+                    "inputs:baseColor"
+                        | "inputs:baseWeight"
+                        | "inputs:diffuseColor"
+                        | "inputs:specularWeight"
+                        | "inputs:baseMetalness"
+                        | "inputs:specularRoughness"
+                ) {
+                    return Err(format!("{path}: unsupported material input {key}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn capture(
+    world: &WorldBuilder,
+    camera: &Camera,
+    lights: &LightList,
+    settings: &RenderSettings,
+    working: Space,
+    volumes: bool,
+    camera_path: Option<&str>,
+) -> Result<SceneSnapshot, String> {
+    if volumes || working != Space::LIN_REC709 {
+        return Err("Static RGB export requires linear Rec.709 and no volumes".into());
+    }
+    let path = camera_path.ok_or("A USD perspective camera is required")?;
+    let (w, h) = settings.get_dimensions();
+    let frame = camera.frame(w, h);
+    if frame.orthographic || camera.has_depth_of_field() && settings.depth_of_field() {
+        return Err(format!(
+            "{path}: only pinhole perspective cameras are supported"
+        ));
+    }
+    let camera = Pinhole {
+        eye: frame.origin.to_array(),
+        lower_left: frame.lower_left.to_array(),
+        horizontal: frame.horizontal.to_array(),
+        vertical: frame.vertical.to_array(),
+        forward: (-frame.w).to_array(),
+        clipping: camera
+            .depth_interval()
+            .ok_or_else(|| format!("{path}: unsupported clipping planes"))?,
+    };
+    let light = match lights.lights() {
+        [LightKind::Dome(dome)] => Emitter {
+            radiance: dome.tint.to_array(),
+            shape: EmitterShape::Dome {
+                world_to_light: dome.world_to_light.to_cols_array_2d(),
+                map: dome.map.clone(),
+            },
+        },
+        [LightKind::Area(area)] => {
+            if area.emitter().shaping().is_some() {
+                return Err("Shaped lights are unsupported".into());
+            }
+            let shape = match area.shape() {
+                AreaShape::Sphere(s) => EmitterShape::Sphere {
+                    center: s.center.to_array(),
+                    radius: s.radius,
+                },
+                AreaShape::Rect(r) => EmitterShape::Rect {
+                    origin: r.origin.to_array(),
+                    u: r.edge_u.to_array(),
+                    v: r.edge_v.to_array(),
+                    normal: r.normal.to_array(),
+                },
+                _ => return Err("Expected a round SphereLight or a RectLight".into()),
+            };
+            Emitter {
+                radiance: area.emitter().color().to_array(),
+                shape,
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Expected one DomeLight, SphereLight or RectLight, found {} lights",
+                lights.count()
+            ));
+        }
+    };
+    let mut surfaces = Vec::new();
+    for (id, geom) in world.receivers() {
+        let mask = world.mask(id);
+        if ![RayMask::CAMERA, RayMask::SHADOW, RayMask::INDIRECT]
+            .iter()
+            .all(|&m| mask.sees(m))
+        {
+            return Err(format!(
+                "Geometry {id}: selective ray visibility is unsupported"
+            ));
+        }
+        let m = world
+            .material(id)
+            .as_openpbr()
+            .ok_or_else(|| format!("Geometry {id}: expected constant material"))?;
+        let metal = m.base_metalness == 1.
+            && m.specular_weight == 1.
+            && m.specular_roughness_anisotropy == 0.
+            && (0.0..=1.0).contains(&m.specular_roughness);
+        let diffuse = m.base_metalness == 0. && m.specular_weight == 0.;
+        if !(metal || diffuse)
+            || m.transmission_weight != 0.
+            || m.subsurface_weight != 0.
+            || m.coat_weight != 0.
+            || m.fuzz_weight != 0.
+            || m.geometry_opacity != 1.
+            || m.emission_luminance != 0.
+            || m.base_color_ptex.is_some()
+        {
+            return Err(format!(
+                "Geometry {id}: expected opaque diffuse or isotropic metal (baseMetalness=1, specularWeight=1, specularRoughness in [0,1])"
+            ));
+        }
+        let shape = match geom {
+            Geometry::Sphere { center, radius } => Shape::Sphere {
+                center: center.to_array(),
+                radius: *radius,
+            },
+            Geometry::TriangleMesh {
+                vertices, indices, ..
+            } => Shape::Mesh {
+                vertices: vertices.clone(),
+                indices: indices.clone(),
+            },
+            _ => {
+                return Err(format!(
+                    "Geometry {id}: expected static, non-instanced triangles or spheres"
+                ));
+            }
+        };
+        surfaces.push(Surface {
+            geometry_id: id,
+            metal_roughness: metal.then_some(m.specular_roughness),
+            albedo: (m.base_weight * m.base_color).to_array(),
+            shape,
+        });
+    }
+    Ok(SceneSnapshot {
+        camera,
+        settings: *settings,
+        surfaces,
+        light,
+    })
+}

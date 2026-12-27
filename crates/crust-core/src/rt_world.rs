@@ -1121,6 +1121,12 @@ impl WorldBuilder {
         self.faces.reserve(additional);
     }
 
+    /// Static export reads the receiver slots before the top-level BVH consumes them.
+    pub(crate) fn receivers(&self) -> impl Iterator<Item = (u32, &Geometry)> {
+        let end = self.light_base.unwrap_or(self.count() as u32);
+        (0..end).map(|id| (id, self.rt.geometry(id)))
+    }
+
     /// Builds the acceleration structure (parallel, deterministic).
     #[must_use = "the committed world is the only way to intersect it"]
     pub fn commit(self) -> World {
