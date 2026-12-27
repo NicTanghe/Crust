@@ -20,7 +20,7 @@ impl Value {
         Vec3::new(self.0[0], self.0[1], self.0[2])
     }
     #[inline]
-    fn blend(self, b: Self, t: f32) -> Self {
+    pub(super) fn blend(self, b: Self, t: f32) -> Self {
         let mut v = self;
         for i in 0..4 {
             v.0[i] += t * (b.0[i] - self.0[i]);
@@ -47,6 +47,7 @@ pub(crate) struct Tile {
     pub width: u32,
     pub height: u32,
     pub offset: u32,
+    pub next: u32,
 }
 
 pub(super) const CONSTANT: u32 = 0;
@@ -128,7 +129,7 @@ fn unary(op: u32, x: f32) -> f32 {
 }
 impl Maps<'_> {
     #[inline]
-    fn image(self, op: Instruction, u: f32, v: f32) -> Value {
+    fn image(self, op: Instruction, u: f32, v: f32, footprint: filter::Footprint) -> Value {
         let [sx, sy, ox, oy] = op.data.0;
         let (u, v) = (u * sx + ox, v * sy + oy);
         let black = Value([0., 0., 0., 1.]);
@@ -146,19 +147,14 @@ impl Maps<'_> {
                     continue;
                 }
             }
-            let w = tile.width;
-            let h = tile.height;
-            let x = ((u - tu) * w as f32 - 0.5).max(0.).min((w - 1) as f32);
-            let y = ((v - tv) * h as f32 - 0.5).max(0.).min((h - 1) as f32);
-            let a = tile.offset + y as u32 * w;
-            let b = tile.offset + (y as u32 + 1).min(h - 1) * w;
-            let j = x as u32;
-            let k = (j + 1).min(w - 1);
-            let t = x - j as f32;
-            let p = self.texels;
-            let low = p[(a + j) as usize].blend(p[(a + k) as usize], t);
-            let high = p[(b + j) as usize].blend(p[(b + k) as usize], t);
-            return low.blend(high, y - y.floor());
+            return self.filtered(
+                tile,
+                u - tu,
+                v - tv,
+                footprint,
+                f32::from_bits(op.args[3]),
+                f32::from_bits(op.args[4]),
+            );
         }
         black
     }
@@ -174,6 +170,7 @@ impl Maps<'_> {
         t: Vec3,
         u: f32,
         v: f32,
+        footprint: filter::Footprint,
     ) {
         for i in 0..chart.count {
             let op = self.code[(chart.first + i) as usize];
@@ -187,9 +184,9 @@ impl Maps<'_> {
                 VIEW => Value::xyz(-view),
                 IMAGE => {
                     if op.aux == 0 {
-                        self.image(op, u, v)
+                        self.image(op, u, v, footprint)
                     } else {
-                        self.image(op, x.0[0], x.0[1])
+                        self.image(op, x.0[0], x.0[1], footprint)
                     }
                 }
                 NORMAL_MAP => {

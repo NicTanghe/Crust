@@ -8,6 +8,7 @@ use super::{
 use crate::vec3::Vec3;
 mod bake;
 mod compile;
+pub(super) mod filter;
 mod program;
 use program::{Bindings, LIMIT, Slots};
 pub(crate) use program::{Instruction, Tile, Value};
@@ -46,7 +47,7 @@ pub(crate) struct Chart {
     height: u32,
     resolution: u32,
     root: u32,
-    sphere: u32,
+    radius: f32,
     first: u32,
     count: u32,
 }
@@ -100,7 +101,7 @@ impl Param {
 impl Chart {
     #[inline]
     fn coordinates(self, p: Vec3, n: Vec3) -> (f32, f32, Vec3) {
-        if self.sphere != 0 {
+        if self.radius > 0. {
             let t = Vec3::new(-n.z, 0., n.x);
             return (
                 0.5 + n.z.atan2(n.x) / core::f32::consts::TAU,
@@ -162,6 +163,7 @@ impl Maps<'_> {
         self,
         material: &mut Material,
         hit: Vec3,
+        diameter: f32,
         view: Vec3,
         n: &mut Vec3,
         exiting: bool,
@@ -175,7 +177,8 @@ impl Maps<'_> {
         let geom = *n;
         let (u, v, t) = chart.coordinates(hit, if exiting { -geom } else { geom });
         let mut slots = [Value([0.; 4]); LIMIT];
-        self.evaluate(chart, &mut slots, hit, view, geom, t, u, v);
+        let footprint = chart.footprint(if exiting { -geom } else { geom }, t, view, diameter);
+        self.evaluate(chart, &mut slots, hit, view, geom, t, u, v, footprint);
         let mut id = chart.root;
         let mut coat = 0.;
         let read = |node: Node, slots: &Slots| {
@@ -225,6 +228,7 @@ impl Maps<'_> {
                             direction,
                             weight: w,
                         } => {
+                            material.alpha = p.alpha;
                             return Scatter::Specular {
                                 direction,
                                 weight: product(w, p.color),
@@ -386,6 +390,38 @@ mod tests {
         assert!(
             (center - Vec3::new(0.06, 0.6, 0.45)).length() < 1e-4,
             "{center:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_receding_checker_converges_to_tile_mean() -> Result<()> {
+        let file = Path::new("../samples/materialx_filter.usda");
+        let (mut s, objects, sky, maps) = scene::load_scene(file, 2)?;
+        s.aov = 1;
+        s.samples = 1;
+        let mut pixels = Vec::new();
+        render_scene(s, &objects, &sky, &maps, Builder::Msah, false, |sums, n| {
+            pixels = sums.iter().map(|p| p.average(n, false)).collect();
+            Ok(false)
+        })?;
+        let mean =
+            maps.texels.iter().map(|p| p.0[0] as f64).sum::<f64>() / maps.texels.len() as f64;
+        let deviation = |row: usize| {
+            pixels[row * 640..(row + 1) * 640]
+                .iter()
+                .map(|p| (p.x as f64 - mean).abs())
+                .sum::<f64>()
+                / 640.
+        };
+        let config = crust_core::config();
+        if config.tex_mip && config.ray_cones {
+            assert!(deviation(110) < 0.005, "distant error {}", deviation(110));
+        }
+        assert!(
+            deviation(340) > 0.025,
+            "foreground contrast {}",
+            deviation(340)
         );
         Ok(())
     }

@@ -180,7 +180,15 @@ fn sample(
 ) -> Pixel {
     let x = ((i % s.width) as f32 + random(seed)) / s.width as f32;
     let y = 1. - ((i / s.width) as f32 + random(seed)) / s.height as f32;
-    let direction = (s.lower_left + s.horizontal * x + s.vertical * y).normalize();
+    let plane = s.lower_left + s.horizontal * x + s.vertical * y;
+    let direction = plane.normalize();
+    let mut diameter = 0.;
+    let mut spread = if maps.tiles.is_empty() {
+        0.
+    } else {
+        0.5 * (s.horizontal.length() / s.width as f32 + s.vertical.length() / s.height as f32)
+            / plane.length()
+    };
     // USD clipping is measured along the optical axis, not along oblique rays.
     let cosine = direction.dot(s.forward);
     let mut ray = Ray::new(s.eye, direction, s.near / cosine, s.far / cosine);
@@ -234,6 +242,7 @@ fn sample(
         if depth == s.depth {
             break;
         }
+        diameter += spread * ray.t_max;
         let hit = ray.at(ray.t_max);
         normal = normal.normalize();
         let exiting = normal.dot(ray.direction) > 0.;
@@ -249,6 +258,7 @@ fn sample(
             maps.scatter(
                 &mut material,
                 hit,
+                diameter,
                 view,
                 &mut normal,
                 exiting,
@@ -285,6 +295,7 @@ fn sample(
                     break;
                 }
                 weight = next;
+                spread = (spread + material.alpha).min(1.);
                 count_emitter = true;
                 let origin = if direction.dot(geom) >= 0. {
                     p
@@ -299,6 +310,7 @@ fn sample(
                     break;
                 }
                 weight = next;
+                spread = 1.;
                 count_emitter = false;
             }
         }

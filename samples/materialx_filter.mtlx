@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<materialx version="1.39">
+  <texcoord name="uv" type="vector2" />
+  <multiply name="repeat" type="vector2">
+    <input name="in1" type="vector2" nodename="uv" />
+    <input name="in2" type="vector2" value="320, 192" />
+  </multiply>
+  <image name="pattern" type="color3">
+    <input name="texcoord" type="vector2" nodename="repeat" />
+    <input name="file" type="filename" value="textures/mtlx_base.1001.png" colorspace="srgb_texture" />
+  </image>
+  <oren_nayar_diffuse_bsdf name="matte" type="BSDF">
+    <input name="color" type="color3" nodename="pattern" />
+  </oren_nayar_diffuse_bsdf>
+  <surface name="finish" type="surfaceshader">
+    <input name="bsdf" type="BSDF" nodename="matte" />
+  </surface>
+  <surfacematerial name="checks" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="finish" />
+  </surfacematerial>
+</materialx>

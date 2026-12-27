@@ -55,6 +55,17 @@ mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn reduce(input: &[Value], width: u32, height: u32, mut output: DisjointSlice<Value>) {
+        let idx = thread::index_1d();
+        let i = idx.get() as u32;
+        if let Some(pixel) = output.get_mut(idx) {
+            *pixel = mtlx::filter::reduce_pixel(input, width, height, i);
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
     pub fn render(
         params: &[Settings],
         materials: &[Material],
@@ -129,8 +140,7 @@ fn render_scene(
     let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
     let values = DeviceBuffer::from_host(&stream, &atlas.values)?;
     let code = DeviceBuffer::from_host(&stream, &atlas.code)?;
-    let tiles = DeviceBuffer::from_host(&stream, &atlas.tiles)?;
-    let texels = DeviceBuffer::from_host(&stream, &atlas.texels)?;
+
     let environment = DeviceBuffer::from_host(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
@@ -158,6 +168,14 @@ fn render_scene(
 
     // SAFETY: this crate embeds the CUDA bundle compiled for kernels.
     let module = unsafe { kernels::load(&ctx)? };
+    let config = crust_core::config();
+    let (texels, tiles) = mtlx::filter::upload(
+        &stream,
+        &module,
+        &atlas.texels,
+        &atlas.tiles,
+        config.tex_mip && config.ray_cones,
+    )?;
     let launch = module.prepare_render(LaunchConfig1D::new(
         count.div_ceil(BLOCK_SIZE),
         BLOCK_SIZE,

@@ -1,0 +1,48 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    metersPerUnit = 1
+    doc = "A repeating checkerboard seen at grazing incidence. Compare the albedo pass at one sample with CRUST_TEX_MIP=0 and 1."
+)
+def Xform "World"
+{
+    def Material "Checks" (
+        prepend references = @materialx_filter.mtlx@</MaterialX/Materials/checks>
+    ) {}
+    def Mesh "Floor" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-40, 0, -2), (40, 0, -2), (40, 0, -50), (-40, 0, -50)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "faceVarying"
+        )
+        rel material:binding = </World/Checks>
+    }
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 1
+    }
+    def Camera "Camera"
+    {
+        float focalLength = 25
+        float verticalApertureOffset = -5
+        float horizontalAperture = 36
+        float fStop = 0
+        double3 xformOp:translate = (0, 1.25, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+def Scope "Render"
+{
+    def RenderSettings "settings"
+    {
+        int2 resolution = (640, 360)
+        int crust:samplesPerPixel = 16
+        int crust:maxDepth = 4
+    }
+}

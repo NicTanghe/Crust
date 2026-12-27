@@ -294,7 +294,10 @@ impl Atlas {
             root,
             first,
             count: instructions,
-            sphere: matches!(shape, Shape::Sphere { .. }) as u32,
+            radius: match shape {
+                Shape::Sphere { radius, .. } => *radius,
+                _ => 0.,
+            },
         })
     }
 

@@ -2,8 +2,53 @@
 //! static program can still use the UV baker. Never bake a world-space input.
 use super::{program::*, *};
 use crate::Result;
-use crust_core::mtlx::{Bsdf, Closure, Closures, Op, Program, TextureRef};
+use crust_core::mtlx::{BinOp, Bsdf, Closure, Closures, Op, Program, TextureRef};
 use std::sync::Arc;
+
+/// Track axis-aligned texture coordinate scaling through common connected
+/// multiply/add nodes. The VM still computes the coordinate itself.
+fn uv_scale(p: &Program, slot: u32) -> Option<[f32; 2]> {
+    let n = p.consts.len();
+    if (slot as usize) < n {
+        return Some([0.; 2]);
+    }
+    match p.ops[slot as usize - n] {
+        Op::TexCoord { .. } => Some([1.; 2]),
+        Op::Binary { op, a, b } => {
+            let (mut scale, c, reverse) = if (b as usize) < n {
+                (uv_scale(p, a)?, p.consts[b as usize], false)
+            } else if (a as usize) < n {
+                (uv_scale(p, b)?, p.consts[a as usize], true)
+            } else {
+                return None;
+            };
+            for i in 0..2 {
+                let x = c.v[if c.arity == 1 { 0 } else { i }];
+                scale[i] *= match op {
+                    BinOp::Add => 1.,
+                    BinOp::Sub => {
+                        if reverse {
+                            -1.
+                        } else {
+                            1.
+                        }
+                    }
+                    BinOp::Mul => x,
+                    BinOp::Div if !reverse => {
+                        if x.abs() > 1e-20 {
+                            1. / x
+                        } else {
+                            0.
+                        }
+                    }
+                    _ => return None,
+                };
+            }
+            Some(scale)
+        }
+        _ => None,
+    }
+}
 
 impl Atlas {
     fn upload_image(&mut self, tex: &TextureRef) -> Result<(u32, u32)> {
@@ -29,6 +74,7 @@ impl Atlas {
             }
             self.tiles.push(Tile {
                 number,
+                next: 0,
                 width: width as u32,
                 height: height as u32,
                 offset,
@@ -139,6 +185,10 @@ impl Atlas {
                         return fallback("texture has no discrete tiles");
                     }
                     ins.aux = coord.is_some() as u32;
+                    // Image arguments 3 and 4 carry the signed UV derivatives.
+                    let [du, dv] = coord.and_then(|s| uv_scale(p, s)).unwrap_or([1.; 2]);
+                    ins.args[3] = (du * scale[0]).to_bits();
+                    ins.args[4] = (dv * scale[1]).to_bits();
                     ins.data = Value([scale[0], scale[1], offset[0], offset[1]]);
                     ins.lanes = *arity as u32;
                     IMAGE

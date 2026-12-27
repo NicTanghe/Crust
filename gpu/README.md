@@ -108,11 +108,6 @@ dot products, mix, clamp, contrast, remap, invert, channel operations,
 luminance, smoothstep and comparisons. Fully constant materials bypass the
 interpreter. The render log reports instruction and tile counts.
 
-Image nodes use bilinear filtering on linear RGBA texels at the finest decoded
-level. Single images repeat and UDIM sets select a tile before filtering.
-The device holds up to 512 MiB of image texels. Lower `CRUST_TEX_MAX` for
-large preloaded assets. Mip selection and on-demand GPU streaming are pending.
-
 The interpreter holds 48 four-channel slots per graph including constants.
 Larger graphs and unsupported operations such as cell noise or height-to-normal
 can use the [UV baker](src/renderer/mtlx/bake.rs) if independent of world-space
@@ -142,6 +137,36 @@ The last two passes exclude directly visible emitters and background.
 Combine contributions in linear space before tone mapping. Adding the two
 display PNGs will give an incorrect result. Mixed materials can need multiple
 samples even for the diagnostic passes.
+
+## GPU texture filtering
+
+Compare the [receding checkerboard](../samples/materialx_filter.usda) at one
+sample per pixel. The MaterialX graph scales the mesh UVs by 320 and 192.
+Look for stable colour near the horizon and distinct checks in the foreground.
+
+```bash
+cargo oxide run -- -i ../samples/materialx_filter.usda --aov albedo --spp 1 -o filtered.png
+CRUST_TEX_MIP=0 cargo oxide run -- -i ../samples/materialx_filter.usda --aov albedo --spp 1 -o bilinear.png
+```
+
+At scene upload a [CUDA kernel](src/renderer/mtlx/filter.rs) builds a
+linear RGBA mip pyramid down to 1×1 for each native image tile. Each level
+uses area-weighted box filtering, including odd and single-pixel axes.
+The 512 MiB device texture budget includes all levels. Lower
+`CRUST_TEX_MAX` for large preloaded assets. On-demand GPU streaming is pending.
+
+A ray cone grows from the camera pixel and widens with surface roughness
+and diffuse bounces. The renderer projects it onto triangle or sphere UVs.
+Magnification uses level-zero bilinear filtering. Minification blends
+adjacent mip levels and takes up to eight samples along elongated footprints.
+Periodic images wrap across seams. UDIM tiles filter independently.
+
+Both `CRUST_TEX_MIP=0` and `CRUST_RAY_CONES=0` select level-zero bilinear
+filtering. The footprint includes image tiling and connected UV scaling
+and translation by constants. More complex coordinate graphs use the
+underlying chart footprint. The filter applies to native MaterialX images.
+Procedural nodes, fallback parameter grids and environment lighting retain
+their own sampling paths.
 
 ## Constant GPU materials
 
