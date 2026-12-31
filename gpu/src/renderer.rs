@@ -2,6 +2,7 @@
 mod anisotropic_fit;
 mod bvh;
 mod compensation;
+mod environment;
 mod eon;
 use crate::{BLOCK_SIZE, Result, ray::Ray, vec3::Vec3};
 pub(crate) use bvh::Builder;
@@ -9,6 +10,7 @@ use bvh::{Block, Node};
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
+use environment::{Alias, Sky};
 
 mod fresnel;
 mod lights;
@@ -79,6 +81,7 @@ mod kernels {
         blocks: &[Block],
         nodes: &[Node],
         sky: &[Vec3],
+        aliases: &[Alias],
         areas: &[Light],
         light_nodes: &[LightNode],
         portals: &[Portal],
@@ -128,7 +131,10 @@ mod kernels {
                     texels,
                 },
                 &World { nodes, blocks },
-                sky,
+                Sky {
+                    pixels: sky,
+                    table: aliases,
+                },
                 Lights {
                     areas,
                     nodes: light_nodes,
@@ -186,7 +192,7 @@ fn render_scene(
 }
 
 fn render_lit(
-    s: Settings,
+    mut s: Settings,
     objects: &[Surface],
     sky: &[Vec3],
     atlas: &Atlas,
@@ -200,11 +206,13 @@ fn render_lit(
         return Err("--portal requires a DomeLight".into());
     }
     let light_nodes = lights::build(areas);
+    let host_aliases = environment::build(&mut s, sky)?;
     println!(
-        "Lighting | {} area lights | {} tree nodes | {} portals",
+        "Lighting | {} area lights | {} tree nodes | {} portals | {} HDRI alias entries",
         areas.len(),
         light_nodes.len(),
-        portals.len()
+        portals.len(),
+        host_aliases.len()
     );
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
@@ -218,6 +226,8 @@ fn render_lit(
     let areas = DeviceBuffer::from_host(&stream, areas)?;
     let light_nodes = DeviceBuffer::from_host(&stream, &light_nodes)?;
     let portals = DeviceBuffer::from_host(&stream, portals)?;
+    let aliases = DeviceBuffer::from_host(&stream, &host_aliases)?;
+    drop(host_aliases);
     let environment = DeviceBuffer::from_host(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
@@ -276,6 +286,7 @@ fn render_lit(
             &blocks,
             &nodes,
             &environment,
+            &aliases,
             &areas,
             &light_nodes,
             &portals,
@@ -343,7 +354,9 @@ pub fn run(
         sky,
         atlas,
         lights: areas,
+        portals: mut windows,
     } = super::scene::load_full(path, bake_size)?;
+    windows.extend_from_slice(portals);
     s.sampling = sampling;
     s.aov = aov;
     if !atlas.charts.is_empty() {
@@ -395,7 +408,7 @@ pub fn run(
         &sky,
         &atlas,
         &areas,
-        portals,
+        &windows,
         builder,
         preview,
         |pixels, samples| {

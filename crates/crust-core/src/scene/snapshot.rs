@@ -22,6 +22,14 @@ pub struct SceneSnapshot {
     pub surfaces: Vec<Surface>,
     pub area_lights: Vec<Emitter>,
     pub background: Option<Emitter>,
+    pub portals: Vec<Portal>,
+}
+
+/// A non-emitting sampling guide linked to the active dome, in world space.
+pub struct Portal {
+    pub origin: [f32; 3],
+    pub u: [f32; 3],
+    pub v: [f32; 3],
 }
 
 pub struct Pinhole {
@@ -106,9 +114,64 @@ pub fn from_usd(
     }
 }
 
+/// Resolve the linked rectangle in the same flattened transform space as geometry.
+fn read_portal(
+    stage: &Stage,
+    index: &dyn moho::scene_index::SceneIndex,
+    path: &moho::openusd::sdf::Path,
+    target: moho::openusd::sdf::Path,
+) -> Result<Option<Portal>, String> {
+    let portal = usd_import::prim_at(stage, target.clone());
+    if portal
+        .type_name()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default()
+        .as_str()
+        != "PortalLight"
+    {
+        return Err(format!(
+            "{path}.portals: expected a PortalLight at {target}"
+        ));
+    }
+    if !portal.is_active().map_err(|e| e.to_string())?
+        || hydra::commit::prune(index, &target).is_some()
+    {
+        return Ok(None);
+    }
+    let dimension = |key: &str| -> Result<f32, String> {
+        let attr = portal.attribute(key);
+        if attr.has_authored_connections().map_err(|e| e.to_string())? {
+            return Err(format!("{target}: connected {key} is unsupported"));
+        }
+        let value = attr.get::<f32>().map_err(|e| e.to_string())?.unwrap_or(1.);
+        if value.is_finite() && value > 0. {
+            Ok(value)
+        } else {
+            Err(format!("{target}: invalid {key}"))
+        }
+    };
+    let xf = hydra::xform::world(&hydra::index::data::PrimData::at(index, &target));
+    let u = xf.transform_vector3(glam::Vec3::X * dimension("inputs:width")?);
+    let v = xf.transform_vector3(glam::Vec3::Y * dimension("inputs:height")?);
+    let origin = xf.transform_point3(glam::Vec3::ZERO) - (u + v) * 0.5;
+    let area = u.cross(v).length();
+    if !origin.is_finite() || !area.is_finite() || area < 1e-7 {
+        return Err(format!("{target}: degenerate portal transform"));
+    }
+    Ok(Some(Portal {
+        origin: origin.to_array(),
+        u: u.to_array(),
+        v: v.to_array(),
+    }))
+}
+
 // Inspect authored features before the CPU importer can substitute fallback
 // materials or drop a light. This is intentionally a small, explicit subset.
-pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
+pub(super) fn check_authored(
+    stage: &Stage,
+    index: &dyn moho::scene_index::SceneIndex,
+) -> Result<Vec<Portal>, String> {
+    let mut portals = Vec::new();
     let mut paths = Vec::new();
     stage
         .traverse(PrimPredicate::DEFAULT, |p| paths.push(p.clone()))
@@ -128,7 +191,20 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
         match kind.as_str() {
             "" | "Scope" | "Xform" | "NodeGraph" | "Mesh" | "Sphere" | "Camera" | "Material"
             | "RenderSettings" | "RenderProduct" | "RenderVar" | "SphereLight" | "RectLight"
-            | "DomeLight" => {}
+            | "PortalLight" => {}
+            "DomeLight" | "DomeLight_1" => {
+                if hydra::commit::prune(index, &path).is_none() {
+                    for target in prim
+                        .relationship("portals")
+                        .forwarded_targets()
+                        .map_err(|e| format!("{path}.portals: {e}"))?
+                    {
+                        if let Some(window) = read_portal(stage, index, &path, target)? {
+                            portals.push(window);
+                        }
+                    }
+                }
+            }
             "Shader" => {
                 let id = prim
                     .attribute("info:id")
@@ -158,7 +234,9 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
                     "{path}: time-sampled {key} requires animation support"
                 ));
             }
-            if kind.as_str() == "DomeLight" && key == "inputs:texture:format" {
+            if matches!(kind.as_str(), "DomeLight" | "DomeLight_1")
+                && key == "inputs:texture:format"
+            {
                 let format = prim
                     .attribute(name.clone())
                     .get::<Token>()
@@ -172,7 +250,7 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
                 || key.starts_with("collection:shadowLink")
                 || key.starts_with("inputs:shaping:")
                 || (key.starts_with("inputs:texture:")
-                    && !(kind.as_str() == "DomeLight"
+                    && !(matches!(kind.as_str(), "DomeLight" | "DomeLight_1")
                         && matches!(key, "inputs:texture:file" | "inputs:texture:format")))
                 || key == "primvars:displayColor"
                 || key == "primvars:displayOpacity"
@@ -210,7 +288,7 @@ pub(super) fn check_authored(stage: &Stage) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(portals)
 }
 
 pub(super) fn capture(
@@ -396,5 +474,6 @@ pub(super) fn capture(
         surfaces,
         area_lights,
         background,
+        portals: Vec::new(),
     })
 }

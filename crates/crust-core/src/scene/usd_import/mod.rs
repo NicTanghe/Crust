@@ -128,11 +128,6 @@ pub(super) fn import(
     // One stage, payloads loaded, read through Moho (design D4).
     let open_start = Instant::now();
     let stage = open_stage(path, path_str)?;
-    if destination == hydra::Destination::Snapshot
-        && let Err(reason) = super::snapshot::check_authored(&stage)
-    {
-        return Ok(hydra::Imported::Snapshot(Err(reason)));
-    }
     let checks_elapsed = options.stage_checks.then(|| {
         let started = Instant::now();
         stage_facts::stage_checks(&stage);
@@ -142,6 +137,14 @@ pub(super) fn import(
     if let Some(wrap) = tweaks.wrap {
         standard = wrap(standard);
     }
+    let portals = if destination == hydra::Destination::Snapshot {
+        match super::snapshot::check_authored(&stage, standard.as_ref()) {
+            Ok(p) => p,
+            Err(reason) => return Ok(hydra::Imported::Snapshot(Err(reason))),
+        }
+    } else {
+        Vec::new()
+    };
     let facts = stage_facts::StageFacts::new(&stage);
     // What `crust render` stamps beside the image: the stage's, not the
     // index's, so read here, before the commit releases the stage, and set
@@ -173,6 +176,11 @@ pub(super) fn import(
         valid,
         destination,
     )?;
+    if let hydra::Imported::Snapshot(Ok(snapshot)) = &mut result
+        && snapshot.background.is_some()
+    {
+        snapshot.portals = portals;
+    }
     if let hydra::Imported::Cpu(scene) = &mut result {
         scene.source.layer_stack = layer_stack;
         scene.source.invisible_overrides = Some(invisible_overrides);

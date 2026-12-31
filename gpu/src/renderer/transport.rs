@@ -1,6 +1,7 @@
 //! RGB light transport for CUDA Oxide.
 use super::{
     Light, Lights, Material, World,
+    environment::Sky,
     material::Scatter,
     mtlx::{GRAPH, Maps},
 };
@@ -14,6 +15,7 @@ pub(crate) struct Settings {
     pub cutouts: u32,
     pub aov: u32,
     pub sky_emission: Vec3,
+    pub sky_pdf_scale: f32,
     pub sky_width: u32,
     pub sky_height: u32,
     pub world_to_light: [Vec3; 3],
@@ -73,10 +75,15 @@ pub(super) fn product(a: Vec3, b: Vec3) -> Vec3 {
 
 // PCG output permutation seeded by pixel and sample.
 #[inline]
-pub(super) fn random(seed: &mut u32) -> f32 {
+pub(super) fn random_bits(seed: &mut u32) -> u32 {
     *seed = seed.wrapping_mul(747796405).wrapping_add(2891336453);
     let word = ((*seed >> ((*seed >> 28) + 4)) ^ *seed).wrapping_mul(277803737);
-    (((word >> 22) ^ word) >> 8) as f32 * (1.0 / 16777216.0)
+    (word >> 22) ^ word
+}
+
+#[inline]
+pub(super) fn random(seed: &mut u32) -> f32 {
+    (random_bits(seed) >> 8) as f32 * (1.0 / 16777216.0)
 }
 
 #[inline]
@@ -263,20 +270,17 @@ fn illumination(
     weight: Vec3,
     settings: Settings,
     lights: Lights,
-    sky: &[Vec3],
+    sky: Sky<'_>,
     visibility: Visibility<'_>,
     seed: &mut u32,
 ) -> Vec3 {
     let mut total = Vec3::ZERO;
-    if !lights.portals.is_empty() {
-        let index =
-            ((random(seed) * lights.portals.len() as f32) as usize).min(lights.portals.len() - 1);
-        let portal = lights.portals[index];
-        let delta = portal.p + portal.u * random(seed) + portal.v * random(seed) - p;
-        if delta.length_squared() > EPS * EPS && side.dot(delta) > 0. {
-            let wi = delta.normalize();
+    if !sky.table.is_empty() || !lights.portals.is_empty() {
+        let wi = sky.sample(settings, lights, p, seed);
+        if side.dot(wi) > 0. {
             let ray = Ray::new(p, wi, EPS, f32::INFINITY);
-            let density = lights.portal_pdf(ray);
+            let radiance = sky.radiance(settings, wi);
+            let density = sky.pdf(settings, lights, ray, radiance);
             if density > 0.
                 && lights.hit(ray, u32::MAX, true).0 == u32::MAX
                 && !visibility.blocked(ray, seed)
@@ -287,7 +291,7 @@ fn illumination(
                 } else {
                     1.
                 };
-                total = product(environment(settings, sky, wi), f) * (w / density);
+                total = product(radiance, f) * (w / density);
             }
         }
     }
@@ -348,25 +352,6 @@ fn illumination(
     total + product(s.emission, f) * (w / light)
 }
 
-#[inline]
-fn environment(s: Settings, sky: &[Vec3], direction: Vec3) -> Vec3 {
-    let m = s.world_to_light;
-    let d = m[0] * direction.x + m[1] * direction.y + m[2] * direction.z;
-    // Same lat-long convention as crust_core::EnvironmentMap.
-    let u = 0.5 - d.x.atan2(d.z) / std::f32::consts::TAU;
-    let v = d.y.max(-1.).min(1.).acos() / std::f32::consts::PI;
-    let x = if u >= 1. {
-        0
-    } else {
-        ((u * s.sky_width as f32) as u32).min(s.sky_width - 1)
-    };
-    let y = ((v * s.sky_height as f32) as u32).min(s.sky_height - 1);
-    product(
-        s.sky_emission,
-        sky[y as usize * s.sky_width as usize + x as usize],
-    )
-}
-
 #[inline(always)]
 fn sample(
     i: u32,
@@ -375,7 +360,7 @@ fn sample(
     material_ids: &[u32],
     maps: Maps<'_>,
     world: &World<'_>,
-    sky: &[Vec3],
+    sky: Sky<'_>,
     lights: Lights,
     seed: &mut u32,
 ) -> Pixel {
@@ -443,7 +428,12 @@ fn sample(
         }
         if id == u32::MAX {
             if dome && !primary_light {
-                let pdf = if compete { lights.portal_pdf(ray) } else { 0. };
+                let radiance = sky.radiance(s, ray.direction);
+                let pdf = if compete {
+                    sky.pdf(s, lights, ray, radiance)
+                } else {
+                    0.
+                };
                 let w = if pdf <= 0. {
                     1.
                 } else if s.sampling == LIGHT {
@@ -451,7 +441,7 @@ fn sample(
                 } else {
                     power(previous_pdf, pdf)
                 };
-                let env = product(weight, environment(s, sky, ray.direction)) * w;
+                let env = product(weight, radiance) * w;
                 result.beauty = result.beauty + env;
                 if depth <= 1 {
                     result.direct = result.direct + env;
@@ -538,7 +528,7 @@ fn sample(
             bounded: s.bounded != 0,
         };
         let delta = glossy && (material.alpha == 0. || eta == 1.);
-        compete = (!lights.areas.is_empty() || !lights.portals.is_empty())
+        compete = (!lights.areas.is_empty() || !lights.portals.is_empty() || !sky.table.is_empty())
             && !delta
             && s.sampling != BSDF;
         spread = if glossy {
@@ -622,7 +612,7 @@ pub(super) fn integrate(
     material_ids: &[u32],
     maps: Maps<'_>,
     world: &World<'_>,
-    sky: &[Vec3],
+    sky: Sky<'_>,
     lights: Lights,
     start: u64,
     end: u64,

@@ -1,7 +1,7 @@
 //! Convert a resolved Crust snapshot to the flat buffers the CUDA kernel reads.
 use crate::{
     Result,
-    renderer::{Light, Material, Settings, Surface, mtlx::Atlas},
+    renderer::{Light, Material, Portal, Settings, Surface, mtlx::Atlas},
     vec3::Vec3,
 };
 use crust_core::snapshot::{self, EmitterShape, Shading, Shape};
@@ -26,7 +26,9 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Fixture, Vec<Surface>, Vec<
         sky,
         atlas,
         lights,
+        portals,
     } = load_full(path, size)?;
+    assert!(portals.is_empty());
     assert!(lights.len() <= 1, "use load_full for multiple lights");
     let source = lights.first().copied().unwrap_or(Light {
         light: Vec3::ZERO,
@@ -66,6 +68,7 @@ pub struct Scene {
     pub sky: Vec<Vec3>,
     pub atlas: Atlas,
     pub lights: Vec<Light>,
+    pub portals: Vec<Portal>,
 }
 
 pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
@@ -194,6 +197,7 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
             cutouts: atlas.has_cutouts() as u32,
             aov: 0,
             sky_emission,
+            sky_pdf_scale: 0.,
             sky_width,
             sky_height,
             world_to_light,
@@ -214,5 +218,14 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
         sky,
         atlas,
         lights,
+        portals: scene
+            .portals
+            .into_iter()
+            .map(|p| Portal {
+                p: vec3(p.origin),
+                u: vec3(p.u),
+                v: vec3(p.v),
+            })
+            .collect(),
     })
 }

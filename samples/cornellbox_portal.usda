@@ -1,0 +1,26 @@
+#usda 1.0
+(
+    defaultPrim = "scene"
+    upAxis = "Y"
+    subLayers = [@cornellbox.usda@]
+    doc = "The open front of the box guides sampling of the sky gradient."
+)
+over "scene"
+{
+    over "Sky"
+    {
+        rel portals = [</scene/Opening/Window>]
+    }
+    def Xform "Opening"
+    {
+        double3 xformOp:translate = (0, 2, 2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def PortalLight "Window"
+        {
+            float inputs:width = 2
+            float inputs:height = 4
+            float3 xformOp:scale = (2, 1, 1)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+        }
+    }
+}

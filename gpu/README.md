@@ -15,9 +15,9 @@ mode selection until the RGB renderer is working.
 | F82 metal and exact dielectric Fresnel | Implemented |
 | Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
 | EON rough diffuse and CLTC sampling | Implemented |
-| Direct lighting MIS | Power heuristic for area lights, dome portals and BSDF samples |
+| Direct lighting MIS | Power heuristic for area lights, lat-long HDRIs, portals and BSDF samples |
 | [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Planned. Decorrelate early splits and merge deeper paths into a flat queue. |
-| [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and optional rectangular dome portals. |
+| [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and USD DomeLight portal relationships. |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
 | Multiple scattering inside rough glass | Planned |
 | Material system | MaterialX subset, constant OpenPBR and preview materials |
@@ -64,9 +64,8 @@ normals, analytic spheres, matte, isotropic metal, clearcoat and dielectric mate
 with an optional DomeLight, or a dome alone, a perspective pinhole camera and linear Rec.709.
 The GPU traverses the same bounding volume hierarchy for camera, bounce and
 shadow rays. Shadow rays stop at the first blocker before the sampled light.
-The standard Cornell scene uses a lat-long EXR dome. The renderer evaluates
-the sky on escaping rays and can also sample it through explicit portals.
-It does not importance sample bright spots in environment maps.
+The standard Cornell scene uses a lat-long EXR dome. The renderer importance
+samples its bright regions and evaluates the sky on escaping rays.
 The renderer does not implement CPU path guiding, adaptive sampling, motion
 blur, volumes or arbitrary shader graphs. It uses a fixed
 ray offset suited to unit-scale geometry. For lighting passes, PNG and preview share Reinhard
@@ -279,22 +278,48 @@ replay from the original receiver. Both paths use the same product of
 branch probabilities. Subtree end indices let visibility rays skip missed
 bounds without a stack. Other emitters can block the selected source.
 
-A portal is a sampling hint for a dome seen through an opening. For the
-open front of the Cornell box, run the following command.
+### USD portals and HDRI importance sampling
+
+The [Cornell portal example](../samples/cornellbox_portal.usda) links the
+sky to the open front of the room. Run it without extra flags.
+
+```sh
+cargo oxide run -- -i ../samples/cornellbox_portal.usda --preview
+```
+
+Author the [USD dome relationship](https://openusd.org/release/api/class_usd_lux_dome_light.html)
+as `rel portals = [</scene/Opening/Window>]`. Each linked [PortalLight](https://openusd.org/release/api/class_usd_lux_portal_light.html)
+defines a rectangle centred in its local XY plane. The snapshot reads
+`inputs:width` and `inputs:height` (both default to one) and applies the
+composed world transform, including parent transforms. Unlinked portals
+do not guide sampling. The static importer rejects animated attributes
+and connected dimensions. The renderer supports one dome.
+
+To add a portal without editing the USD file, pass its world-space corner
+and two edge vectors. Repeated flags add windows alongside any authored ones.
+The following command gives the same opening on the original Cornell scene.
 
 ```sh
 cargo oxide run -- -i ../samples/cornellbox.usda --portal -2,0,2,4,0,0,0,4,0 --preview
 ```
 
-Each `--portal` takes nine comma-separated world-space values, a corner
-followed by two edge vectors. Repeat the flag for more windows. These
-rectangles are two-sided and invisible. They add no emission and cannot
-cut through geometry. Shadow rays must reach the sky beyond the window.
-The GPU chooses one portal uniformly and sums the mixture density over
-all portals intersected by that direction, including overlapping ones.
-This linear scan suits a small number of windows. Portal hints currently
-come from the command line. USD portal relationships and HDRI luminance
-sampling are outside this implementation.
+Portals are invisible, two-sided sampling guides. They add no emission and
+cannot cut through geometry. Shadow rays must reach the sky beyond the window.
+The GPU sums the probability densities of all overlapping windows, so the
+cost of evaluating the portal density grows linearly with their count.
+
+For a textured dome, the [environment sampler](src/renderer/environment.rs)
+builds a Walker–Vose alias table once on the CPU and uploads eight bytes per
+texel. Each texel gets probability proportional to tinted linear Rec.709
+luminance times its solid angle. The GPU picks a texel in constant time
+and samples uniformly in azimuth and cosine of polar angle inside it.
+Black maps and single-texel skies skip the table.
+
+With both proposals available, each direct sky sample has a 50% chance of
+using the HDRI and a 50% chance of picking a uniform random portal.
+Both explicit samples and escaping BSDF rays use the full mixture density
+in MIS. With only one proposal it receives the entire sampling probability.
+`--sampling bsdf` bypasses both and skips the table upload.
 
 ## Direct lighting and multiple importance sampling
 
@@ -316,9 +341,9 @@ Rectangles use area converted to solid angle and spheres use a uniform cone.
 EON uses the full CLTC and uniform mixture. Rough glass includes Fresnel
 branch probabilities and the transmission Jacobian.
 
-`light` uses explicit samples for direct area lighting while continuing BSDF
+`light` uses explicit samples for direct area and environment lighting while continuing BSDF
 paths for indirect illumination. `bsdf` skips explicit light samples.
-Camera rays, delta events and dome hits outside the portals keep full weight.
+Camera rays, delta events and directions with zero competing light density keep full weight.
 The direct AOV includes both weighted contributions at the first bounce.
 
 ## Mirror reflections
