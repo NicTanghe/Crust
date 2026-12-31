@@ -9,6 +9,9 @@ use crust_core::{LightBounds, LightTree, Vec3A};
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Light {
+    // Zero for an analytic light, otherwise a MaterialX chart in the geometry BVH.
+    pub kind: u32,
+    pub leaf: u32,
     pub light: Vec3,
     pub radius: f32,
     pub edge_u: Vec3,
@@ -33,13 +36,23 @@ impl Light {
         } else {
             let u = v(self.edge_u);
             let d = v(self.edge_v);
-            (
-                p + u.min(Vec3A::ZERO) + d.min(Vec3A::ZERO),
-                p + u.max(Vec3A::ZERO) + d.max(Vec3A::ZERO),
-                v(self.light_normal),
-                1.,
-                u.cross(d).length(),
-            )
+            if self.kind != 0 {
+                (
+                    p.min(p + u).min(p + d),
+                    p.max(p + u).max(p + d),
+                    Vec3A::Z,
+                    -1.,
+                    u.cross(d).length(),
+                )
+            } else {
+                (
+                    p + u.min(Vec3A::ZERO) + d.min(Vec3A::ZERO),
+                    p + u.max(Vec3A::ZERO) + d.max(Vec3A::ZERO),
+                    v(self.light_normal),
+                    1.,
+                    u.cross(d).length(),
+                )
+            }
         };
         let y = self.emission.dot(Vec3::new(0.2126, 0.7152, 0.0722));
         LightBounds {
@@ -55,6 +68,9 @@ impl Light {
 
     #[inline]
     fn distance(self, ray: Ray) -> f32 {
+        if self.kind != 0 {
+            return f32::INFINITY;
+        }
         if self.radius > 0. {
             return sphere_distance(ray, self.light, self.radius);
         }
@@ -78,6 +94,7 @@ pub(crate) struct LightNode {
     index: u32,
     end: u32,
     radius: f32,
+    analytic: u32,
 }
 
 pub(super) fn build(lights: &[Light]) -> Vec<LightNode> {
@@ -101,6 +118,7 @@ pub(super) fn build(lights: &[Light]) -> Vec<LightNode> {
             radius: 0.5 * (b.max - b.min).length(),
             index,
             end: if leaf { 1 } else { 0 },
+            analytic: (leaf && lights[index as usize].kind == 0) as u32,
         })
         .collect();
     // An interior index points to its right child. Each subtree occupies
@@ -109,7 +127,9 @@ pub(super) fn build(lights: &[Light]) -> Vec<LightNode> {
         nodes[i].end = if nodes[i].end == 1 {
             i as u32 + 1
         } else {
-            nodes[nodes[i].index as usize].end
+            let right = nodes[nodes[i].index as usize];
+            nodes[i].analytic = nodes[i + 1].analytic | right.analytic;
+            right.end
         };
     }
     nodes
@@ -233,6 +253,12 @@ impl Lights<'_> {
         let mut i = 0;
         while (i as usize) < self.nodes.len() {
             let n = self.nodes[i as usize];
+            // The geometry BVH already handles visibility and stochastic
+            // coverage for emissive surfaces. Skip entire mesh subtrees.
+            if n.analytic == 0 {
+                i = n.end;
+                continue;
+            }
             if n.end != i + 1 {
                 i = if n.intersects(ray, inv) { i + 1 } else { n.end };
                 continue;
@@ -270,6 +296,15 @@ impl Lights<'_> {
             }
         }
         sum / self.portals.len() as f32
+    }
+}
+
+/// Retain the preorder index for reverse MIS queries on geometry hits.
+pub(super) fn set_leaves(areas: &mut [Light], nodes: &[LightNode]) {
+    for (i, n) in nodes.iter().enumerate() {
+        if n.end == i as u32 + 1 {
+            areas[n.index as usize].leaf = i as u32;
+        }
     }
 }
 
@@ -319,6 +354,8 @@ mod tests {
     const WHITE: Vec3 = Vec3::new(1., 1., 1.);
     fn sphere(p: Vec3, r: f32, c: Vec3) -> Light {
         Light {
+            kind: 0,
+            leaf: 0,
             light: p,
             radius: r,
             emission: c,

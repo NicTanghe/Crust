@@ -89,13 +89,13 @@ impl Atlas {
         &mut self,
         p: &Program,
         c: &Closures,
-        output: Option<u32>,
+        outputs: &[u32],
     ) -> Result<(u32, u32, Vec<u32>)> {
         if !p.is_well_formed() {
             return Err("Invalid MaterialX operands".into());
         }
         let dynamic = |s: u32| s as usize >= p.consts.len();
-        if p.ops.is_empty() {
+        if p.ops.is_empty() && outputs.is_empty() {
             return Ok((0, 0, vec![]));
         }
         let fallback = |reason: &str| -> Result<(u32, u32, Vec<u32>)> {
@@ -265,7 +265,7 @@ impl Atlas {
             }
         }
         let mut roots = Vec::new();
-        roots.extend(output);
+        roots.extend_from_slice(outputs);
         for node in &c.nodes {
             bindings(node, p.consts.len()).visit(|r| roots.push(*r - 1));
         }

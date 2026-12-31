@@ -124,8 +124,8 @@ impl Atlas {
         shape: &Shape,
         size: u32,
     ) -> Result<Chart> {
-        if !closures.emission.is_empty() || closures.volume.is_some() {
-            return Err("MaterialX currently requires no emission and no volume".into());
+        if closures.volume.is_some() {
+            return Err("MaterialX volumes are unsupported".into());
         }
         for op in &program.ops {
             match op {
@@ -140,11 +140,17 @@ impl Atlas {
                 _ => {}
             }
         }
+        let edf = self.edf(program, closures)?;
         let coverage = self.coverage(program, closures.opacity)?;
         let reads_chart = program.reads_chart();
         // Keep visibility operations out of the BSDF evaluator.
         let mut shading = closures.clone();
         shading.opacity = None;
+        if shading.root.is_none() && !shading.emission.is_empty() {
+            shading.root = Some(shading.nodes.len() as u32);
+            shading.nodes.push(Closure::Empty);
+        }
+        shading.emission.clear();
         // Flattening can leave the unselected branches of a constant mix.
         let mut live = vec![false; shading.nodes.len()];
         live[shading.root.ok_or("Missing MaterialX BSDF")? as usize] = true;
@@ -173,7 +179,7 @@ impl Atlas {
         let (shading_program, remap) = program.optimize(&roots);
         shading.for_each_slot(|s| *s = remap[*s as usize].expect("shading root survives"));
         let (program, closures) = (&shading_program, &shading);
-        let (first, instructions, registers) = self.compile(program, closures, None)?;
+        let (first, instructions, registers) = self.compile(program, closures, &[])?;
         let native = instructions != 0;
         let resolution = if !native && program.reads_chart() {
             size
@@ -349,6 +355,8 @@ impl Atlas {
         }
         Ok(Chart {
             coverage,
+            edf,
+            source: u32::MAX,
             origin: Vec3::ZERO,
             du: Vec3::ZERO,
             dv: Vec3::ZERO,

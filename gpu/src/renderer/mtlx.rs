@@ -9,6 +9,8 @@ use crate::vec3::Vec3;
 mod allocate;
 mod bake;
 mod compile;
+mod emission;
+pub(crate) use emission::Term;
 pub(super) mod filter;
 mod micromap;
 mod opacity;
@@ -28,6 +30,7 @@ const WHITE: Vec3 = Vec3::new(1., 1., 1.);
 #[derive(Default)]
 pub(crate) struct Atlas {
     pub charts: Vec<Chart>,
+    pub terms: Vec<Term>,
     pub nodes: Vec<Node>,
     pub values: Vec<Param>,
     pub code: Vec<Instruction>,
@@ -42,6 +45,8 @@ pub(crate) struct Atlas {
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Chart {
     coverage: opacity::Coverage,
+    edf: emission::Edf,
+    source: u32,
     origin: Vec3,
     du: Vec3,
     dv: Vec3,
@@ -86,6 +91,7 @@ pub(crate) struct Param {
 #[derive(Clone, Copy)]
 pub(super) struct Maps<'a> {
     pub charts: &'a [Chart],
+    pub terms: &'a [Term],
     pub nodes: &'a [Node],
     pub values: &'a [Param],
     pub code: &'a [Instruction],

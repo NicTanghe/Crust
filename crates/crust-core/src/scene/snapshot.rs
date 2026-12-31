@@ -359,9 +359,6 @@ pub(super) fn capture(
             _ => return Err("Expected SphereLights, RectLights and at most one DomeLight".into()),
         }
     }
-    if area_lights.is_empty() && background.is_none() {
-        return Err("A dome or area light is required".into());
-    }
     let mut surfaces = Vec::new();
     for (id, geom) in world.receivers() {
         let mask = world.mask(id);
@@ -467,6 +464,14 @@ pub(super) fn capture(
             }),
             shape,
         });
+    }
+    if area_lights.is_empty()
+        && background.is_none()
+        && !surfaces
+            .iter()
+            .any(|s| matches!(&s.material, Shading::MaterialX(g) if !g.1.emission.is_empty()))
+    {
+        return Err("A dome, area light or emissive MaterialX surface is required".into());
     }
     Ok(SceneSnapshot {
         camera,

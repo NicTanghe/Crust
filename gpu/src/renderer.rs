@@ -21,13 +21,16 @@ pub(crate) mod mtlx;
 pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
+mod split;
 mod transport;
-use transport::Sum;
+pub(crate) use split::MAX_SPLIT;
+use split::{Branches, Pending};
 #[cfg(test)]
 use transport::sphere_distance;
 pub(crate) use transport::{BSDF, LIGHT, MIS, Settings, Surface};
 #[cfg(test)]
-use transport::{EPS, Pixel, random};
+use transport::{EPS, random};
+use transport::{Pixel, Sum};
 
 struct World<'a> {
     nodes: &'a [Node],
@@ -74,6 +77,27 @@ mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn merge_rays(
+        partial: &[Pixel],
+        base: u32,
+        pixels: u32,
+        split: u32,
+        mut output: DisjointSlice<Sum>,
+    ) {
+        let i = thread::index_1d().get() as u32;
+        if i >= pixels {
+            return;
+        }
+        // SAFETY: the tile is within output and every lane owns one pixel.
+        let sum = unsafe { &mut *output.as_mut_ptr().add((base + i) as usize) };
+        for j in 0..split {
+            sum.add(partial[(j * pixels + i) as usize]);
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
     pub fn render(
         params: &[Settings],
         materials: &[Material],
@@ -86,6 +110,7 @@ mod kernels {
         light_nodes: &[LightNode],
         portals: &[Portal],
         charts: &[Chart],
+        terms: &[mtlx::Term],
         graph: &[GraphNode],
         values: &[Param],
         code: &[Instruction],
@@ -96,6 +121,11 @@ mod kernels {
         end: u64,
         mut scratch: DisjointSlice<Value>,
         workers: u32,
+        base: u32,
+        jobs: u32,
+        resuming: u32,
+        mut queue: DisjointSlice<Pending>,
+        mut partial: DisjointSlice<Pixel>,
         mut output: DisjointSlice<Sum>,
     ) {
         let lane = thread::index_1d().get() as u32;
@@ -111,39 +141,71 @@ mod kernels {
             unsafe { mtlx::Spill::new(scratch.as_mut_ptr().add((lane * stride) as usize), stride) }
         };
         let mut i = lane;
-        while (i as usize) < output.len() {
-            // SAFETY: each lane owns one residue class modulo workers.
-            let pixel = unsafe { &mut *output.as_mut_ptr().add(i as usize) };
-            let s = params[0];
-            transport::integrate(
-                i,
-                s,
-                materials,
-                material_ids,
-                Maps {
-                    charts,
-                    spill,
-                    nodes: graph,
-                    values,
-                    code,
-                    tiles,
-                    cells,
-                    texels,
-                },
-                &World { nodes, blocks },
-                Sky {
-                    pixels: sky,
-                    table: aliases,
-                },
-                Lights {
-                    areas,
-                    nodes: light_nodes,
-                    portals,
-                },
-                start,
-                end,
-                pixel,
-            );
+        let s = params[0];
+        while i < jobs {
+            let child = resuming != 0;
+            let n = if child { 1 } else { s.split };
+            // SAFETY: camera lanes own disjoint columns of a jobs * split
+            // queue. Child lanes consume one element each in the next launch.
+            // With splitting disabled no queue pointer is dereferenced.
+            let (resume, branches) = unsafe {
+                let ptr = queue.as_mut_ptr();
+                let ray = if child {
+                    *ptr.add(i as usize)
+                } else {
+                    Pending::EMPTY
+                };
+                let start = if n > 1 { ptr.add(i as usize) } else { ptr };
+                (ray, Branches::new(start, jobs, n))
+            };
+            branches.clear();
+            let result = if child && resume.depth == 0 {
+                Pixel {
+                    beauty: Vec3::ZERO,
+                    direct: Vec3::ZERO,
+                }
+            } else {
+                transport::integrate(
+                    base + i,
+                    s,
+                    materials,
+                    material_ids,
+                    Maps {
+                        charts,
+                        terms,
+                        spill,
+                        nodes: graph,
+                        values,
+                        code,
+                        tiles,
+                        cells,
+                        texels,
+                    },
+                    &World { nodes, blocks },
+                    Sky {
+                        pixels: sky,
+                        table: aliases,
+                    },
+                    Lights {
+                        areas,
+                        nodes: light_nodes,
+                        portals,
+                    },
+                    start,
+                    end,
+                    resume,
+                    branches,
+                )
+            };
+            // SAFETY: grid-stride iteration assigns every job to one lane.
+            // Child jobs are bounded by partial.len(), camera jobs by the tile.
+            unsafe {
+                if child {
+                    *partial.as_mut_ptr().add(i as usize) = result;
+                } else {
+                    (*output.as_mut_ptr().add((base + i) as usize)).add(result);
+                }
+            }
             i += workers;
         }
     }
@@ -205,6 +267,12 @@ fn render_lit(
     if !portals.is_empty() && s.sky_width == 0 {
         return Err("--portal requires a DomeLight".into());
     }
+    if !(1..=MAX_SPLIT).contains(&s.split) {
+        return Err("Invalid ray split count".into());
+    }
+    if (1..=3).contains(&s.aov) {
+        s.split = 1;
+    }
     let light_nodes = lights::build(areas);
     let host_aliases = environment::build(&mut s, sky)?;
     println!(
@@ -217,13 +285,17 @@ fn render_lit(
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
     let params = DeviceBuffer::from_host(&stream, &[s])?;
+    let terms = DeviceBuffer::from_host(&stream, &atlas.terms)?;
     let charts = DeviceBuffer::from_host(&stream, &atlas.charts)?;
     let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
     let values = DeviceBuffer::from_host(&stream, &atlas.values)?;
     let cells = DeviceBuffer::from_host(&stream, &atlas.cells)?;
     let code = DeviceBuffer::from_host(&stream, &atlas.code)?;
 
-    let areas = DeviceBuffer::from_host(&stream, areas)?;
+    let mut sources = areas.to_vec();
+    lights::set_leaves(&mut sources, &light_nodes);
+    let areas = DeviceBuffer::from_host(&stream, &sources)?;
+    drop(sources);
     let light_nodes = DeviceBuffer::from_host(&stream, &light_nodes)?;
     let portals = DeviceBuffer::from_host(&stream, portals)?;
     let aliases = DeviceBuffer::from_host(&stream, &host_aliases)?;
@@ -264,45 +336,92 @@ fn render_lit(
         config.tex_mip && config.ray_cones,
     )?;
     let overflow = atlas.peak.saturating_sub(mtlx::LOCAL);
-    // Cap scratch at 64 MiB by reusing lanes for large frames.
+    // Keep both the continuation queue and MaterialX scratch bounded.
+    let tile = split::tile_size(count, s.split);
+    let capacity = tile * s.split;
+    let entries = if s.split > 1 { capacity as usize } else { 0 };
+    let mut queue = DeviceBuffer::<Pending>::zeroed(&stream, entries)?;
+    let mut partial = DeviceBuffer::<Pixel>::zeroed(&stream, entries)?;
+    if entries > 0 {
+        println!(
+            "Indirect splitting | {} branches | {} queued rays | {} bytes",
+            s.split,
+            entries,
+            entries * (size_of::<Pending>() + size_of::<Pixel>())
+        );
+    }
     let workers = if overflow == 0 {
-        count
+        capacity
     } else {
-        count.min((4_194_304 / overflow).max(1))
+        capacity.min((4_194_304 / overflow).max(1))
     };
     let mut scratch = DeviceBuffer::<Value>::zeroed(&stream, (overflow * workers) as usize)?;
-    let launch = module.prepare_render(LaunchConfig1D::new(
-        workers.div_ceil(BLOCK_SIZE),
-        BLOCK_SIZE,
-        0,
-    ))?;
+    let grid = |n: u32| LaunchConfig1D::new(n.div_ceil(BLOCK_SIZE), BLOCK_SIZE, 0);
+    let primary = module.prepare_render(grid(tile.min(workers)))?;
+    let secondary = module.prepare_render(grid(workers))?;
+    let merge = module.prepare_merge_rays(grid(tile))?;
     progressive(s, &stream, live, frame, |start, end, out| {
-        module.render(
-            &stream,
-            &launch,
-            &params,
-            &attributes,
-            &material_ids,
-            &blocks,
-            &nodes,
-            &environment,
-            &aliases,
-            &areas,
-            &light_nodes,
-            &portals,
-            &charts,
-            &graph,
-            &values,
-            &code,
-            &tiles,
-            &cells,
-            &texels,
-            start,
-            end,
-            &mut scratch,
-            workers,
-            out,
-        )?;
+        let mut launch = |start: u64,
+                          end: u64,
+                          base: u32,
+                          jobs: u32,
+                          child: bool,
+                          partial: &mut DeviceBuffer<Pixel>,
+                          out: &mut DeviceBuffer<Sum>|
+         -> Result<()> {
+            module.render(
+                &stream,
+                if child { &secondary } else { &primary },
+                &params,
+                &attributes,
+                &material_ids,
+                &blocks,
+                &nodes,
+                &environment,
+                &aliases,
+                &areas,
+                &light_nodes,
+                &portals,
+                &charts,
+                &terms,
+                &graph,
+                &values,
+                &code,
+                &tiles,
+                &cells,
+                &texels,
+                start,
+                end,
+                &mut scratch,
+                workers,
+                base,
+                jobs,
+                child as u32,
+                &mut queue,
+                partial,
+                out,
+            )?;
+            Ok(())
+        };
+        if s.split == 1 {
+            return launch(start, end, 0, count, false, &mut partial, out);
+        }
+        for sample in start..end {
+            for base in (0..count).step_by(tile as usize) {
+                let pixels = tile.min(count - base);
+                launch(sample, sample + 1, base, pixels, false, &mut partial, out)?;
+                launch(
+                    sample,
+                    sample + 1,
+                    base,
+                    pixels * s.split,
+                    true,
+                    &mut partial,
+                    out,
+                )?;
+                module.merge_rays(&stream, &merge, &partial, base, pixels, s.split, out)?;
+            }
+        }
         Ok(())
     })
 }
@@ -344,6 +463,7 @@ pub fn run(
     builder: Builder,
     bounded: bool,
     sampling: u32,
+    split: u32,
     aov: u32,
     bake_size: u32,
     portals: &[Portal],
@@ -358,6 +478,7 @@ pub fn run(
     } = super::scene::load_full(path, bake_size)?;
     windows.extend_from_slice(portals);
     s.sampling = sampling;
+    s.split = split;
     s.aov = aov;
     if !atlas.charts.is_empty() {
         println!(

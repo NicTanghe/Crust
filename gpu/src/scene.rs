@@ -31,6 +31,8 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Fixture, Vec<Surface>, Vec<
     assert!(portals.is_empty());
     assert!(lights.len() <= 1, "use load_full for multiple lights");
     let source = lights.first().copied().unwrap_or(Light {
+        kind: 0,
+        leaf: 0,
         light: Vec3::ZERO,
         radius: -1.,
         edge_u: Vec3::ZERO,
@@ -181,6 +183,8 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
             } => (vec3(origin), 0., vec3(u), vec3(v), vec3(normal)),
         };
         lights.push(Light {
+            kind: 0,
+            leaf: 0,
             light,
             radius,
             edge_u,
@@ -189,10 +193,12 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
             emission: vec3(emitter.radiance),
         });
     }
+    atlas.register_emitters(&objects, &mut lights)?;
     let cam = scene.camera;
     Ok(Scene {
         settings: Settings {
             sampling: crate::renderer::MIS,
+            split: 1,
             bounded: 1,
             cutouts: atlas.has_cutouts() as u32,
             aov: 0,

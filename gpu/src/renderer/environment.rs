@@ -140,9 +140,40 @@ impl Sky<'_> {
         Vec3::new(d.dot(m[0]), d.dot(m[1]), d.dot(m[2])).normalize()
     }
 
+    /// Small, distant windows benefit from focused sampling. As they fill
+    /// the receiving hemisphere the map can target bright texels directly.
+    /// The projected area is a proposal heuristic, never a visibility test.
     #[inline]
-    pub fn sample(self, s: Settings, lights: Lights, p: Vec3, seed: &mut u32) -> Vec3 {
-        if !self.table.is_empty() && (lights.portals.is_empty() || random(seed) < 0.5) {
+    pub(super) fn map_probability(self, lights: Lights, p: Vec3, side: Vec3) -> f32 {
+        if self.table.is_empty() {
+            return 0.;
+        }
+        if lights.portals.is_empty() {
+            return 1.;
+        }
+        let mut fraction = 0.;
+        let mut reachable = false;
+        for portal in lights.portals {
+            let delta = portal.p + (portal.u + portal.v) * 0.5 - p;
+            let extent = 0.5 * (side.dot(portal.u).abs() + side.dot(portal.v).abs());
+            if delta.dot(side) + extent <= 0. {
+                continue;
+            }
+            reachable = true;
+            let d2 = delta.length_squared().max(EPS * EPS);
+            let area = portal.u.cross(portal.v).dot(delta).abs() / d2.sqrt();
+            fraction += area / (PI * d2 + area);
+        }
+        if !reachable {
+            1.
+        } else {
+            0.2 + 0.6 * fraction.min(1.)
+        }
+    }
+
+    #[inline]
+    pub fn sample(self, s: Settings, lights: Lights, p: Vec3, q: f32, seed: &mut u32) -> Vec3 {
+        if !self.table.is_empty() && (lights.portals.is_empty() || random(seed) < q) {
             return self.sample_map(s, seed);
         }
         let index =
@@ -157,7 +188,7 @@ impl Sky<'_> {
 
     /// The same mixture competes with BSDF samples on escaped paths.
     #[inline]
-    pub fn pdf(self, s: Settings, lights: Lights, ray: Ray, radiance: Vec3) -> f32 {
+    pub fn pdf(self, s: Settings, lights: Lights, ray: Ray, q: f32, radiance: Vec3) -> f32 {
         let map = luminance(radiance) * s.sky_pdf_scale;
         if lights.portals.is_empty() {
             return map;
@@ -166,7 +197,7 @@ impl Sky<'_> {
         if self.table.is_empty() {
             portal
         } else {
-            0.5 * (map + portal)
+            q * map + (1. - q) * portal
         }
     }
 }
@@ -232,6 +263,28 @@ mod tests {
         }
         assert!((polar as f32 / 100_000. - 0.1).abs() < 0.004);
         Ok(())
+    }
+
+    #[test]
+    fn mixture_tracks_apparent_window_size_and_side() {
+        let table = [Alias {
+            other: 0,
+            threshold: 1.,
+        }];
+        let sky = Sky {
+            pixels: &[WHITE],
+            table: &table,
+        };
+        let portals = ["-1,-1,0,2,0,0,0,2,0".parse().unwrap()];
+        let lights = Lights {
+            areas: &[],
+            nodes: &[],
+            portals: &portals,
+        };
+        let near = sky.map_probability(lights, -Vec3::Z * 0.1, Vec3::Z);
+        let far = sky.map_probability(lights, -Vec3::Z * 10., Vec3::Z);
+        assert!(near > 0.7 && far < 0.3);
+        assert_eq!(sky.map_probability(lights, -Vec3::Z, -Vec3::Z), 1.);
     }
 
     #[test]

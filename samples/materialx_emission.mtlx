@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<materialx version="1.39" colorspace="lin_rec709">
+  <uniform_edf name="warm" type="EDF">
+    <input name="color" type="color3" value="10, 5, 1.5" />
+  </uniform_edf>
+  <surface name="panel_surface" type="surfaceshader">
+    <input name="edf" type="EDF" nodename="warm" />
+  </surface>
+  <surfacematerial name="panel" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="panel_surface" />
+  </surfacematerial>
+  <position name="P" type="vector3">
+    <input name="space" type="string" value="world" />
+  </position>
+  <dotproduct name="phase" type="float">
+    <input name="in1" type="vector3" nodename="P" />
+    <input name="in2" type="vector3" value="6, 32, 0" />
+  </dotproduct>
+  <sin name="bands" type="float">
+    <input name="in" type="float" nodename="phase" />
+  </sin>
+  <smoothstep name="glow" type="float">
+    <input name="in" type="float" nodename="bands" />
+    <input name="low" type="float" value="-0.3" />
+    <input name="high" type="float" value="0.15" />
+  </smoothstep>
+  <standard_surface name="ceramic" type="surfaceshader">
+    <input name="base_color" type="color3" value="0.1, 0.26, 0.5" />
+    <input name="specular_roughness" type="float" value="0.25" />
+    <input name="emission" type="float" nodename="glow" />
+    <input name="emission_color" type="color3" value="0.6, 7, 18" />
+  </standard_surface>
+  <surfacematerial name="orb" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="ceramic" />
+  </surfacematerial>
+</materialx>

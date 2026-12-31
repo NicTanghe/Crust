@@ -16,11 +16,12 @@ mode selection until the RGB renderer is working.
 | Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
 | EON rough diffuse and CLTC sampling | Implemented |
 | Direct lighting MIS | Power heuristic for area lights, lat-long HDRIs, portals and BSDF samples |
-| [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Planned. Decorrelate early splits and merge deeper paths into a flat queue. |
+| [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Optional early diffuse split with rotated samples and a bounded CUDA queue. |
 | [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and USD DomeLight portal relationships. |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
 | Multiple scattering inside rough glass | Planned |
 | Material system | MaterialX subset, constant OpenPBR and preview materials |
+| MaterialX emission | Two-sided triangle and sphere emitters with light-tree sampling and MIS |
 | MaterialX opacity | Any-hit traversal and conservative software opacity micromaps |
 | MaterialX graph evaluation | Last-use slot allocation, common expression reuse and GPU spill storage |
 | AOVs | Beauty, direct, albedo, normal, UV, diffuse and specular |
@@ -132,7 +133,7 @@ Supported combinations include mix, add, multiply and approximate dielectric
 layers over diffuse or metal. Diffuse models include EON, Oren–Nayar and
 Burley. GGX supports independent tangent and bitangent roughness.
 A combined reflection/transmission dielectric is supported for closed glass.
-Separate transmission-only lobes, thin walls, emissive materials,
+Separate transmission-only lobes, thin walls,
 thin films, volumes, hair, sheen, subsurface and arbitrary
 primvar inputs are outside this subset.
 
@@ -268,7 +269,8 @@ cargo oxide run -- -i ../samples/materialx_light_tree.usda --preview
 ```
 
 The [static scene snapshot](../crates/crust-core/src/scene/snapshot.rs) stores
-finite lights in `area_lights` and the optional dome in `background`.
+analytic lights in `area_lights` and the optional dome in `background`.
+The GPU adapter adds emissive MaterialX geometry to the finite light list.
 With two or more area lights, the GPU adapter uses the existing
 [CPU light tree builder](../crates/crust-core/src/light/tree.rs) and uploads
 a flat array of bounds, flux, orientation cones and child indices. The
@@ -277,6 +279,36 @@ When a BSDF ray hits a light, its leaf index identifies each branch to
 replay from the original receiver. Both paths use the same product of
 branch probabilities. Subtree end indices let visibility rays skip missed
 bounds without a stack. Other emitters can block the selected source.
+
+### Emissive MaterialX meshes and spheres
+
+```sh
+cargo oxide run -- -i ../samples/materialx_emission.usda --preview
+```
+
+The [scene](../samples/materialx_emission.usda) has no analytic lights or
+dome. Its [MaterialX graph](../samples/materialx_emission.mtlx) pairs a
+warm panel using only a uniform EDF with a glossy sphere whose emission
+varies with world position. An EDF describes emitted radiance. A surface
+can also have a BSDF that reflects or transmits incoming light.
+
+The [emission evaluator](src/renderer/mtlx/emission.rs) sums weighted EDF
+terms, including RGB weights and generalized Schlick falloff. It folds
+constant emission on the host. Varying emission requires a supported
+native MaterialX graph and uses the same texture filtering and opacity
+rules as other surfaces. Volume emission is unsupported.
+
+Each emissive triangle or sphere gets a light-tree leaf. The GPU samples
+triangles uniformly by area and spheres by solid angle. Geometry emits on
+both sides and remains in the geometry BVH for visibility and shading.
+The renderer adds emitted light before continuing through the BSDF, even
+when a ray reaches an emitter at the last allowed bounce. The direct AOV
+includes emission visible to the camera or reached after one scatter.
+
+For varying EDFs the tree uses four probes per material as a brightness
+estimate, with a nonzero fallback for dark probes. Spatial patterns can
+make this estimate inaccurate. It affects how often a light is chosen.
+Both MIS paths evaluate the actual radiance at the sampled position.
 
 ### USD portals and HDRI importance sampling
 
@@ -315,8 +347,12 @@ luminance times its solid angle. The GPU picks a texel in constant time
 and samples uniformly in azimuth and cosine of polar angle inside it.
 Black maps and single-texel skies skip the table.
 
-With both proposals available, each direct sky sample has a 50% chance of
-using the HDRI and a 50% chance of picking a uniform random portal.
+When both proposals are available, the mixture adapts to the apparent size
+of the portals at the shading point. Small openings favour portal sampling.
+As the projected openings grow, the probability of sampling the HDRI
+increases from 20% toward 80%. If all portals lie behind the receiving
+side, the HDRI gets the entire probability. The portal branch selects a
+window uniformly. This geometric heuristic does not track sample variance.
 Both explicit samples and escaping BSDF rays use the full mixture density
 in MIS. With only one proposal it receives the entire sampling probability.
 `--sampling bsdf` bypasses both and skips the table upload.
@@ -335,8 +371,8 @@ cargo oxide run -- -i ../samples/materialx_anisotropic.usda --sampling bsdf  --s
 [Transport](src/renderer/transport.rs) defaults to `mis`. After selecting a
 material lobe, the GPU selects and samples an area light when available and continues the BSDF path.
 Both use the same conditional lobe and compare densities per steradian.
-Each technique gets weight `p² / (p² + q²)` when the two can reach the same
-emitter. The light density includes the probability of choosing that emitter.
+The power heuristic uses `(n p)² / ((n p)² + (m q)²)` when both techniques
+can reach the emitter. Here `n` and `m` count samples from each technique. The light density includes the probability of choosing that emitter.
 Rectangles use area converted to solid angle and spheres use a uniform cone.
 EON uses the full CLTC and uniform mixture. Rough glass includes Fresnel
 branch probabilities and the transmission Jacobian.
@@ -345,6 +381,35 @@ branch probabilities and the transmission Jacobian.
 paths for indirect illumination. `bsdf` skips explicit light samples.
 Camera rays, delta events and directions with zero competing light density keep full weight.
 The direct AOV includes both weighted contributions at the first bounce.
+
+## Indirect ray splitting
+
+```sh
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --split 4 --preview
+```
+
+`--split 1` is the default. Values 2–8 split the first diffuse event if
+it occurs at either of the first two surface hits. A reflection or refraction
+can precede that event. Later bounces continue with one ray per branch.
+The sample count in the window and `--spp` always refer to camera samples.
+Albedo, normal and UV passes skip splitting.
+
+Each camera path shares its prefix and explicit light samples. A random
+Cranley–Patterson rotation shifts a stratified set of direction samples.
+The GPU reuses the diffuse sampler, including the EON CLTC mixture, and
+gives each branch its own random stream for later scattering. With four
+branches, each carries one quarter of the sampled throughput. MIS compares
+four times the BSDF density with the light density at that vertex only.
+
+The [flat queue](src/renderer/split.rs) groups the same branch index across
+pixels. CUDA launches on one stream produce rays, trace each continuation
+and sum the results in a fixed order. The queue and result buffers use at
+most 64 MiB combined. Larger images run in tiles. Empty slots are skipped
+during tracing. A single-ray render allocates no queue storage.
+
+Splitting can reduce indirect noise at a fixed camera sample count.
+It also costs extra work and does not add camera samples at silhouettes.
+For a time budget, compare against raising `--spp` on your scene.
 
 ## Mirror reflections
 

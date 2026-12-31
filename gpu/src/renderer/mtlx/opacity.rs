@@ -34,7 +34,7 @@ impl Atlas {
                 }
             } else {
                 let (first, count, registers) =
-                    self.compile(&mask, &Closures::default(), Some(output))?;
+                    self.compile(&mask, &Closures::default(), &[output])?;
                 if count == 0 {
                     return Err("Opacity requires a supported native MaterialX graph".into());
                 }

@@ -63,7 +63,7 @@ impl Value {
         Self([v.x, v.y, v.z, 0.])
     }
     #[inline]
-    fn rgb(self) -> Vec3 {
+    pub(super) fn rgb(self) -> Vec3 {
         Vec3::new(self.0[0], self.0[1], self.0[2])
     }
     #[inline]

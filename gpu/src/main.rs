@@ -16,6 +16,7 @@ fn main() -> Result<()> {
     let mut output = None;
     let mut spp = None;
     let mut sampling = None;
+    let mut split = None;
     let mut bounded = None;
     let mut aov = None;
     let mut bake = None;
@@ -30,6 +31,13 @@ fn main() -> Result<()> {
             "--intervals" => intervals = true,
             "-i" | "--input" => input = Some(args.next().ok_or("missing USD path")?),
             "--spp" => spp = Some(args.next().ok_or("missing sample count")?.parse::<u32>()?),
+            "--split" => {
+                let n = args.next().ok_or("missing split count")?.parse::<u32>()?;
+                if !(1..=renderer::MAX_SPLIT).contains(&n) {
+                    return Err(format!("--split expects 1..={}", renderer::MAX_SPLIT).into());
+                }
+                split = Some(n);
+            }
             "--sampling" => {
                 sampling = Some(match args.next().as_deref() {
                     Some("mis") => renderer::MIS,
@@ -80,7 +88,7 @@ fn main() -> Result<()> {
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -97,12 +105,14 @@ fn main() -> Result<()> {
             builder.unwrap_or_default(),
             bounded.unwrap_or(true),
             sampling.unwrap_or(renderer::MIS),
+            split.unwrap_or(1),
             aov.unwrap_or(0),
             bake.unwrap_or(128),
             &portals,
         ),
         _ if !portals.is_empty() => Err("--portal requires -i".into()),
         _ if aov.is_some() || bake.is_some() => Err("--aov and --bake-size require -i".into()),
+        _ if split.is_some() => Err("--split requires -i".into()),
         _ if sampling.is_some() => Err("--sampling requires -i".into()),
         _ if bounded.is_some() => Err("--vndf requires -i".into()),
         _ if builder.is_some() => Err("--bvh requires -i".into()),

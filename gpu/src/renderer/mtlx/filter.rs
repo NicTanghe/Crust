@@ -308,6 +308,7 @@ mod tests {
         }
         let maps = Maps {
             charts: &[],
+            terms: &[],
             nodes: &[],
             values: &[],
             code: &[],

@@ -194,13 +194,14 @@ impl Material {
         view: Vec3,
         n: Vec3,
         weight: Vec3,
-        seed: &mut u32,
+        u: f32,
+        v: f32,
     ) -> (Vec3, Vec3) {
         let r = self.diffuse_roughness;
         let (bounce, ratio) = if r > 0. && self.kind != OREN && self.kind != BURLEY {
-            eon::sample(view, n, r, random(seed), random(seed))
+            eon::sample(view, n, r, u, v)
         } else {
-            (around(n, random(seed).sqrt(), seed), 1.)
+            (around(n, u.sqrt(), v), 1.)
         };
         let cosine = n.dot(bounce);
         let diffuse = self.diffuse(view, n, bounce);
