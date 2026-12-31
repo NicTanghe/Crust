@@ -16,6 +16,7 @@ fn main() -> Result<()> {
     let mut output = None;
     let mut adaptive = renderer::adaptive::Options::default();
     let mut spp = None;
+    let mut sampler = None;
     let mut sampling = None;
     let mut split = None;
     let mut bounded = None;
@@ -47,6 +48,11 @@ fn main() -> Result<()> {
                     return Err(format!("--split expects 1..={}", renderer::MAX_SPLIT).into());
                 }
                 split = Some(n);
+            }
+            "--sampler" => {
+                sampler = Some(renderer::sampler::parse(
+                    &args.next().ok_or("missing sampler")?,
+                )?)
             }
             "--sampling" => {
                 sampling = Some(match args.next().as_deref() {
@@ -98,7 +104,7 @@ fn main() -> Result<()> {
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -115,6 +121,7 @@ fn main() -> Result<()> {
             adaptive,
             builder.unwrap_or_default(),
             bounded.unwrap_or(true),
+            sampler,
             sampling.unwrap_or(renderer::MIS),
             split.unwrap_or(1),
             aov.unwrap_or(0),
@@ -125,6 +132,7 @@ fn main() -> Result<()> {
         _ if !portals.is_empty() => Err("--portal requires -i".into()),
         _ if aov.is_some() || bake.is_some() => Err("--aov and --bake-size require -i".into()),
         _ if split.is_some() => Err("--split requires -i".into()),
+        _ if sampler.is_some() => Err("--sampler requires -i".into()),
         _ if sampling.is_some() => Err("--sampling requires -i".into()),
         _ if bounded.is_some() => Err("--vndf requires -i".into()),
         _ if builder.is_some() => Err("--bvh requires -i".into()),

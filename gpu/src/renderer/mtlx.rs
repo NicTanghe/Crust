@@ -391,11 +391,6 @@ mod tests {
         s.width = 160;
         s.height = 90;
         s.samples = 1;
-        let mut pixels = Vec::new();
-        render_scene(s, &objects, &sky, &maps, Builder::Msah, false, |sums, n| {
-            pixels = sums.iter().map(|p| p.average(n, false)).collect();
-            Ok(false)
-        })?;
         let source = snapshot::from_usd(file, &crust_assets::FileAssets::new())?;
         let Shading::MaterialX(graph) = &source.surfaces[0].material else {
             panic!("missing graph")
@@ -408,34 +403,58 @@ mod tests {
         };
         let to_cpu = |p: Vec3| Vec3A::new(p.x, p.y, p.z);
         let mut slots = Vec::new();
-        // Recreate the first camera sample on the fixture's z=0 plane.
-        for y in (10..80).step_by(7) {
-            for x in (10..150).step_by(5) {
-                let i = y * s.width + x;
-                let mut seed = i;
-                let u = (x as f32 + random(&mut seed)) / s.width as f32;
-                let v = 1. - (y as f32 + random(&mut seed)) / s.height as f32;
-                let ray = (s.lower_left + s.horizontal * u + s.vertical * v).normalize();
-                let hit = s.eye + ray * (-s.eye.z / ray.z);
-                graph.0.eval(
-                    &ShadeCtx {
-                        uv: (0., 0.),
-                        normal: Vec3A::Z,
-                        tangent: Vec3A::ZERO,
-                        position: to_cpu(hit),
-                        view: to_cpu(ray),
-                        uv_width: 0.,
-                        curve: None,
-                        primvars: &[],
-                    },
-                    &mut slots,
-                );
-                let reference = slots[color as usize].rgb();
-                let actual = to_cpu(pixels[i as usize]);
-                assert!(
-                    (actual - reference).length() < 0.0002,
-                    "({x},{y}) got {actual:?}, expected {reference:?}"
-                );
+        use crate::renderer::sampler;
+        for mode in [sampler::PCG, sampler::SOBOL, sampler::BLUE] {
+            s.sampler = mode;
+            let mut pixels = Vec::new();
+            render_scene(s, &objects, &sky, &maps, Builder::Msah, false, |sums, n| {
+                pixels = sums.iter().map(|p| p.average(n, false)).collect();
+                Ok(false)
+            })?;
+            // Recreate the first camera sample on the fixture's z=0 plane.
+            for y in (10..80).step_by(7) {
+                for x in (10..150).step_by(5) {
+                    let i = y * s.width + x;
+                    let [jx, jy] = match mode {
+                        sampler::SOBOL => {
+                            openqmc::SobolSampler::new(x as i32, y as i32, s.frame as i32, 0)
+                                .new_domain(0)
+                                .draw_sample_f32::<2>()
+                        }
+                        sampler::BLUE => {
+                            openqmc::SobolBnSampler::new(x as i32, y as i32, s.frame as i32, 0)
+                                .new_domain(0)
+                                .draw_sample_f32::<2>()
+                        }
+                        _ => {
+                            let mut seed = i ^ s.frame.wrapping_mul(0x632be5ab);
+                            [random(&mut seed), random(&mut seed)]
+                        }
+                    };
+                    let u = (x as f32 + jx) / s.width as f32;
+                    let v = 1. - (y as f32 + jy) / s.height as f32;
+                    let ray = (s.lower_left + s.horizontal * u + s.vertical * v).normalize();
+                    let hit = s.eye + ray * (-s.eye.z / ray.z);
+                    graph.0.eval(
+                        &ShadeCtx {
+                            uv: (0., 0.),
+                            normal: Vec3A::Z,
+                            tangent: Vec3A::ZERO,
+                            position: to_cpu(hit),
+                            view: to_cpu(ray),
+                            uv_width: 0.,
+                            curve: None,
+                            primvars: &[],
+                        },
+                        &mut slots,
+                    );
+                    let reference = slots[color as usize].rgb();
+                    let actual = to_cpu(pixels[i as usize]);
+                    assert!(
+                        (actual - reference).length() < 0.0002,
+                        "mode {mode} ({x},{y}) got {actual:?}, expected {reference:?}"
+                    );
+                }
             }
         }
         Ok(())

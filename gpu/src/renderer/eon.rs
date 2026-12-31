@@ -120,6 +120,23 @@ pub(super) fn sample(view: Vec3, n: Vec3, r: f32, u: f32, v: f32) -> (Vec3, f32)
 }
 
 #[test]
+fn uniform_component_covers_directions_outside_cltc() {
+    // Section 4, Listing 4. At grazing incidence the opposite horizon
+    // receives energy even where the transformed cosine has zero density.
+    let n = Vec3::Z;
+    let view = Vec3::new(1., 0., 0.1).normalize();
+    let (a, b, c, d, clip, uniform) = cltc(view, n, 1.);
+    assert!(uniform > 0.);
+    let (wi, weight) = sample(view, n, 1., uniform * 0.05, 0.5);
+    // For this view the local axes coincide with the world axes.
+    assert!(wi.z > 0. && evaluate(Vec3::X, 1., view, n, wi).x > 0.);
+    assert_eq!(clipped_pdf(wi, a, b, c, d, clip), 0.);
+    let density = pdf(view, n, 1., wi);
+    assert!((density - uniform / TAU).abs() < 1e-7);
+    assert!((weight * density * PI - wi.z).abs() < 1e-6);
+}
+
+#[test]
 fn cltc_matches_hemisphere_integral_and_reciprocity() {
     let color = Vec3::new(1., 0.6, 0.1);
     let n = Vec3::Z;

@@ -204,6 +204,12 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
         },
         settings: Settings {
             sampling: crate::renderer::MIS,
+            sampler: match scene.settings.sampler() {
+                crust_core::SamplerKind::Sobol => crate::renderer::sampler::SOBOL,
+                crust_core::SamplerKind::SobolBn => crate::renderer::sampler::BLUE,
+                _ => u32::MAX,
+            },
+            frame: scene.settings.frame() as u32,
             split: 1,
             bounded: 1,
             cutouts: atlas.has_cutouts() as u32,

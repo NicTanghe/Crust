@@ -16,6 +16,7 @@ mode selection until the RGB renderer is working.
 | Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
 | EON rough diffuse and CLTC sampling | Implemented |
 | Direct lighting MIS | Power heuristic for area lights, lat-long HDRIs, portals and BSDF samples |
+| Sample sequences | OpenQMC Owen-scrambled Sobol, blue-noise Sobol and PCG |
 | [Adaptive sampling](https://github.com/NicTanghe/Crust/issues/2) | GPU Welford variance and warp votes with CPU tile compaction |
 | [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Optional early diffuse split with rotated samples and a bounded CUDA queue. |
 | [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and USD DomeLight portal relationships. |
@@ -375,13 +376,51 @@ Both use the same conditional lobe and compare densities per steradian.
 The power heuristic uses `(n p)² / ((n p)² + (m q)²)` when both techniques
 can reach the emitter. Here `n` and `m` count samples from each technique. The light density includes the probability of choosing that emitter.
 Rectangles use area converted to solid angle and spheres use a uniform cone.
-EON uses the full CLTC and uniform mixture. Rough glass includes Fresnel
-branch probabilities and the transmission Jacobian.
+Rough glass includes Fresnel branch probabilities and the transmission Jacobian.
+
+**EON sampling requirement.** Keep the [Section 4, Listing 4 mixture](https://jcgt.org/published/0014/01/06/paper.pdf)
+of clipped linearly transformed cosine (CLTC) and uniform hemisphere sampling
+for rough EON. CLTC alone misses some directions where EON reflects light.
+Both ordinary and split rays must use the full mixture density for throughput
+and for the BSDF PDF in light MIS. This internal mixture stays active even
+with `--sampling bsdf`. PCG, Sobol and blue-noise Sobol supply the two input
+numbers to [the same direction sampler](src/renderer/eon.rs). At zero
+roughness the distribution reduces to cosine sampling.
 
 `light` uses explicit samples for direct area and environment lighting while continuing BSDF
 paths for indirect illumination. `bsdf` skips explicit light samples.
 Camera rays, delta events and directions with zero competing light density keep full weight.
 The direct AOV includes both weighted contributions at the first bounce.
+
+## Sample sequences
+
+```bash
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --sampler sobolBn --split 4 --preview
+```
+
+`--sampler` controls sample placement. `--sampling` still selects the light,
+BSDF or MIS estimator. The GPU follows USD `crust:sampler` and `crust:frame`.
+An explicit CLI sampler overrides USD, including unsupported lattice and PMJ
+settings.
+
+| Sampler | Behaviour |
+|---|---|
+| `sobol` | Default when USD omits the sampler. Owen-scrambled Sobol with a separate scramble per pixel. |
+| `sobolBn` | Uses OpenQMC's 256×256 blue-noise ranking and scrambling tables to distribute error across pixels. |
+| `pcg` | Sequential random draws, matching the original GPU sequence at frame zero. |
+
+[CUDA sequence generation](src/renderer/sampler.rs) uses the same OpenQMC
+crate as the CPU renderer. The host uploads 2 KiB of direction data for
+Sobol and an additional 512 KiB for blue noise. The GPU computes pairs
+on demand for subpixel positions, area light positions, sky texel jitter,
+portal positions, diffuse scattering and GGX facet directions. Each bounce
+and split continuation gets distinct domains. Adaptive compaction preserves
+the original pixel ID. Every 65,536 samples a new pattern starts.
+
+Discrete choices such as opacity, lobe selection, Fresnel branching and
+HDRI alias selection still use PCG. The two renderers can use different
+dimensions for transport. Blue noise changes the spatial distribution of
+error and may help at low sample counts. It does not filter the image.
 
 ## Adaptive sampling
 
@@ -402,8 +441,9 @@ of the mean RGB vector. One camera sample includes all its split branches.
 
 At the minimum and after each subsequent batch of up to eight samples,
 each valid pixel must meet both error targets. An additional spatial check
-compares odd versus even sample means between horizontal and vertical
-neighbours inside the tile. This helps detect grain without treating a
+compares two sample groups between horizontal and vertical neighbours
+inside the tile. Each pair sends one sample to each group in a shuffled
+order so Sobol stratification does not separate the groups systematically. This helps detect grain without treating a
 stable colour edge as noise. A failed check resets the tile. Retirement
 requires passing again at least eight samples after the first success.
 
@@ -429,6 +469,11 @@ sed 's/(512, 512)/(128, 128)/' ../samples/cornellbox_guided.usda > target/grain-
 python3 tools/bench_adaptive.py target/grain-check.usda --spp 512 --split 4
 python3 tools/bench_adaptive.py ../samples/cornellbox_guided.usda --spp 64 --min-spp 8 --threshold 0.01 --split 4 --timing-only
 ```
+
+Use `--samplers` to benchmark PCG, Sobol and blue-noise Sobol at fixed
+SPP instead. Use `--reference path/to/image.png` to reuse a reference PNG
+with the same dimensions, camera and scene. A different `crust:frame` on
+a static scene avoids sharing the same initial samples.
 
 Optionally add `--previous path/to/older-binary` to include another adaptive
 implementation. The script warms each mode, rotates the order across three

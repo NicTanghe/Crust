@@ -39,13 +39,25 @@ pub(super) struct Stats {
     b: f64,
     rgb_m2: f64,
     luma_m2: f64,
-    alternating: f64,
+    difference: f64,
     spp: u64,
 }
 
 #[inline]
 fn luma(r: f64, g: f64, b: f64) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+// Sobol pairs stratify the first coordinate, so a plain odd/even split
+// can mistake a stable gradient for persistent noise. Flip the assignment
+// independently for each pair, keeping the two groups balanced.
+#[inline]
+fn sign(pair: u32) -> f64 {
+    if openqmc::pcg::hash(pair) >> 31 == 0 {
+        1.
+    } else {
+        -1.
+    }
 }
 
 impl Stats {
@@ -63,7 +75,8 @@ impl Stats {
         self.rgb_m2 += dr * (r - self.r) + dg * (g - self.g) + db * (b - self.b);
         self.luma_m2 += luma(dr, dg, db) * luma(r - self.r, g - self.g, b - self.b);
         let y = luma(r, g, b);
-        self.alternating += if self.spp & 1 == 1 { y } else { -y };
+        let signed = y * sign(((self.spp - 1) >> 1) as u32);
+        self.difference += if self.spp & 1 == 1 { signed } else { -signed };
     }
 
     #[inline]
@@ -76,7 +89,7 @@ impl Stats {
             && self.rgb_m2 <= k * (self.r * self.r + self.g * self.g + self.b * self.b)
     }
 
-    // Half the difference of the odd and even means, relative to their
+    // Half the difference of the two balanced group means, relative to their
     // overall mean. Static texture and geometric edges cancel in expectation.
     #[inline]
     pub fn residual(&self) -> f32 {
@@ -86,7 +99,7 @@ impl Stats {
         }
         let n = self.spp as f64;
         let odd = (self.spp & 1) as f64;
-        ((self.alternating - odd * y) / ((n - odd / n) * y)) as f32
+        ((self.difference - odd * sign((self.spp >> 1) as u32) * y) / ((n - odd / n) * y)) as f32
     }
 }
 
@@ -134,7 +147,7 @@ mod tests {
         let mut grain = Stats::default();
         for i in 0..33 {
             edge.record(42., 42., 42.);
-            let v = if i % 2 == 0 { 1.2 } else { 0.8 };
+            let v = 1. + sign(i / 2) * if i % 2 == 0 { 0.2 } else { -0.2 };
             grain.record(v, v, v);
         }
         assert!(grain.stable(0.05));
@@ -155,7 +168,12 @@ mod tests {
             min: 5,
             threshold: 1e-6,
         };
-        for split in [1, 4] {
+        for (split, mode) in [
+            (1, super::super::sampler::PCG),
+            (4, super::super::sampler::SOBOL),
+            (4, super::super::sampler::BLUE),
+        ] {
+            s.sampler = mode;
             s.split = split;
             let mut reference = Vec::new();
             render_configured(

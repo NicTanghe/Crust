@@ -177,13 +177,26 @@ impl Frame {
     }
 
     #[inline]
-    pub(super) fn glass(self, view: Vec3, eta: f32, seed: &mut u32) -> (Vec3, f32) {
+    #[cfg(test)]
+    fn glass(self, view: Vec3, eta: f32, seed: &mut u32) -> (Vec3, f32) {
+        self.glass_sample(view, eta, Default::default(), 0, seed)
+    }
+    #[inline]
+    pub(super) fn glass_sample(
+        self,
+        view: Vec3,
+        eta: f32,
+        seq: super::sampler::Sequence,
+        domain: u32,
+        seed: &mut u32,
+    ) -> (Vec3, f32) {
         use super::transport::random;
         if eta == 1. {
             return (-view, 1.);
         }
         let (h, t, _) = if self.ax > 0. {
-            self.facet(view, false, random(seed), random(seed))
+            let (u, v) = seq.pair(domain, seed);
+            self.facet(view, false, u, v)
         } else {
             (self.n, 1., 1.)
         };

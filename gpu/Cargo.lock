@@ -274,6 +274,7 @@ dependencies = [
  "cuda-device",
  "cuda-host",
  "minifb",
+ "openqmc-rs",
  "openusd",
  "png",
 ]

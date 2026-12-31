@@ -4,6 +4,7 @@ use super::{
     environment::Sky,
     material::Scatter,
     mtlx::{GRAPH, Maps},
+    sampler::Sequence,
     split::{self, Branches, Pending},
 };
 use crate::{ray::Ray, vec3::Vec3};
@@ -12,6 +13,8 @@ use crate::{ray::Ray, vec3::Vec3};
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Settings {
     pub sampling: u32,
+    pub sampler: u32,
+    pub frame: u32,
     pub split: u32,
     pub bounded: u32,
     pub cutouts: u32,
@@ -250,23 +253,22 @@ impl Lobe {
     }
 
     #[inline]
-    fn sample(self, weight: Vec3, seed: &mut u32) -> (Vec3, Vec3) {
+    fn sample(self, weight: Vec3, seq: Sequence, domain: u32, seed: &mut u32) -> (Vec3, Vec3) {
         if !self.glossy {
-            return self.material.sample_diffuse(
-                self.view,
-                self.n,
-                weight,
-                random(seed),
-                random(seed),
-            );
+            let (u, v) = seq.pair(domain, seed);
+            return self
+                .material
+                .sample_diffuse(self.view, self.n, weight, u, v);
         }
         if self.eta > 0. {
-            let (out, g) = self.frame.glass(self.view, self.eta, seed);
+            let (out, g) = self
+                .frame
+                .glass_sample(self.view, self.eta, seq, domain, seed);
             return (out, weight * g);
         }
         let (out, g, c) = if self.material.alpha > 0. {
-            self.frame
-                .reflection(self.view, self.bounded, random(seed), random(seed))
+            let (u, v) = seq.pair(domain, seed);
+            self.frame.reflection(self.view, self.bounded, u, v)
         } else {
             (
                 (-self.view).reflect(self.n).normalize(),
@@ -293,12 +295,14 @@ fn illumination(
     sky: Sky<'_>,
     visibility: Visibility<'_>,
     bsdf_samples: f32,
+    seq: Sequence,
+    domain: u32,
     seed: &mut u32,
 ) -> Vec3 {
     let mut total = Vec3::ZERO;
     if !sky.table.is_empty() || !lights.portals.is_empty() {
         let q = sky.map_probability(lights, p, side);
-        let wi = sky.sample(settings, lights, p, q, seed);
+        let wi = sky.sample(settings, lights, p, q, seq, domain, seed);
         if side.dot(wi) > 0. {
             let ray = Ray::new(p, wi, EPS, f32::INFINITY);
             let radiance = sky.radiance(settings, wi);
@@ -330,9 +334,8 @@ fn illumination(
         return total;
     }
     let s = lights.areas[id as usize];
+    let (mut u, mut v) = seq.pair(domain + 1, seed);
     let (wi, d) = if s.radius == 0. {
-        let mut u = random(seed);
-        let mut v = random(seed);
         if s.kind != 0 && u + v > 1. {
             u = 1. - u;
             v = 1. - v;
@@ -350,14 +353,10 @@ fn illumination(
             if s.kind == 0 {
                 return total;
             }
-            around(Vec3::Z, 1. - 2. * random(seed), random(seed))
+            around(Vec3::Z, 1. - 2. * u, v)
         } else {
             let span = sphere_span(s.radius, d2);
-            around(
-                delta * (1. / d2.sqrt()),
-                1. - random(seed) * span,
-                random(seed),
-            )
+            around(delta * (1. / d2.sqrt()), 1. - u * span, v)
         };
         let d = sphere_distance(Ray::new(p, wi, EPS, f32::INFINITY), s.light, s.radius);
         if d < EPS || d == f32::INFINITY {
@@ -418,13 +417,15 @@ fn sample(
     world: &World<'_>,
     sky: Sky<'_>,
     lights: Lights,
+    seq: Sequence,
     seed: &mut u32,
     resume: Pending,
     branches: Branches,
 ) -> Pixel {
     let (mut ray, mut spread) = if resume.depth == 0 {
-        let x = ((i % s.width) as f32 + random(seed)) / s.width as f32;
-        let y = 1. - ((i / s.width) as f32 + random(seed)) / s.height as f32;
+        let (jx, jy) = seq.pair(0, seed);
+        let x = ((i % s.width) as f32 + jx) / s.width as f32;
+        let y = 1. - ((i / s.width) as f32 + jy) / s.height as f32;
         let plane = s.lower_left + s.horizontal * x + s.vertical * y;
         let direction = plane.normalize();
         let spread = if maps.tiles.is_empty() {
@@ -649,14 +650,17 @@ fn sample(
         } else {
             1
         };
+        // Independent, stable domains for sky, area, transmission side and BSDF.
+        let domain = 1 + depth * 5;
         if compete {
             let shadow = Visibility {
                 diameter,
                 spread,
                 ..visibility
             };
-            let mut direct =
-                illumination(p, geom, lobe, next, s, lights, sky, shadow, n as f32, seed);
+            let mut direct = illumination(
+                p, geom, lobe, next, s, lights, sky, shadow, n as f32, seq, domain, seed,
+            );
             if eta > 0. {
                 // Refraction starts on the opposite side of the geometric surface.
                 direct = direct
@@ -670,6 +674,8 @@ fn sample(
                         sky,
                         shadow,
                         n as f32,
+                        seq,
+                        domain + 2,
                         seed,
                     );
             }
@@ -682,8 +688,7 @@ fn sample(
             }
         }
         if n > 1 {
-            let u = random(seed);
-            let v = random(seed);
+            let (u, v) = seq.pair(domain + 4, seed);
             let base = random_bits(seed);
             for j in 0..n {
                 let (x, y) = split::rotated(u, v, j, n);
@@ -713,7 +718,7 @@ fn sample(
             }
             break;
         }
-        let (bounce, next) = lobe.sample(next, seed);
+        let (bounce, next) = lobe.sample(next, seq, domain + 4, seed);
         if next == Vec3::ZERO || (eta == 0. && (geom.dot(bounce) <= 0. || normal.dot(bounce) <= 0.))
         {
             break;
@@ -754,6 +759,8 @@ pub(super) struct Sum {
 #[inline]
 pub(super) fn integrate(
     i: u32,
+    samples: &[u32],
+    branch: u32,
     s: Settings,
     materials: &[Material],
     material_ids: &[u32],
@@ -772,7 +779,9 @@ pub(super) fn integrate(
     };
     for k in start..end {
         let mut seed = if resume.depth == 0 {
-            i ^ (k as u32).wrapping_mul(0x9e3779b9) ^ ((k >> 32) as u32).wrapping_mul(0x85ebca6b)
+            i ^ s.frame.wrapping_mul(0x632be5ab)
+                ^ (k as u32).wrapping_mul(0x9e3779b9)
+                ^ ((k >> 32) as u32).wrapping_mul(0x85ebca6b)
         } else {
             resume.seed
         };
@@ -785,6 +794,7 @@ pub(super) fn integrate(
             world,
             sky,
             lights,
+            Sequence::new(samples, i % s.width, i / s.width, s.frame, k, branch),
             &mut seed,
             resume,
             branches,

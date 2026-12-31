@@ -20,7 +20,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path)
     parser.add_argument("--timing-only", action="store_true", help="skip the reference render")
-    parser.add_argument("--previous", type=Path)
+    compare = parser.add_mutually_exclusive_group()
+    compare.add_argument("--previous", type=Path)
+    compare.add_argument("--samplers", action="store_true", help="compare fixed PCG, Sobol and blue-noise Sobol")
+    parser.add_argument("--reference", type=Path, help="existing high-sample PNG for this scene")
     parser.add_argument("--spp", type=int, default=512)
     parser.add_argument("--split", type=int, default=4)
     parser.add_argument("--min-spp", type=int, default=32)
@@ -28,9 +31,11 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
     binary = Path("target/release/crust-gpu")
-    folder = Path("target/bench-adaptive")
+    folder = Path("target/bench-samplers" if args.samplers else "target/bench-adaptive")
     folder.mkdir(exist_ok=True)
     modes = {"fixed": binary, "adaptive": binary}
+    if args.samplers:
+        modes = {name: binary for name in ("pcg", "sobol", "sobolBn")}
     if args.previous:
         modes["previous"] = args.previous
     timings = {name: [] for name in modes}
@@ -38,7 +43,9 @@ def main():
     def render(name, spp):
         cmd = [modes.get(name, binary), "-i", args.scene, "--split", str(args.split),
                "--spp", str(spp), "-o", folder / f"{name}.png"]
-        if name not in ("fixed", "reference"):
+        if args.samplers:
+            cmd += ["--sampler", "pcg" if name == "reference" else name]
+        elif name not in ("fixed", "reference"):
             cmd += ["--min-spp", str(args.min_spp), "--threshold", str(args.threshold)]
         start = time.perf_counter()
         log = subprocess.check_output(cmd, text=True)
@@ -58,8 +65,9 @@ def main():
         for name, times in timings.items():
             print(name, f"median {statistics.median(times):.3f}s")
         return
-    render("reference", 4096)
-    ref = rgb(folder / "reference.png")
+    if not args.reference:
+        render("reference", 4096)
+    ref = rgb(args.reference or folder / "reference.png")
     for name, times in timings.items():
         data = rgb(folder / f"{name}.png")
         mse = sum((x - y) ** 2 for x, y in zip(data, ref, strict=True)) / len(ref)

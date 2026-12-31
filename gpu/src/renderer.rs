@@ -23,6 +23,7 @@ pub(crate) mod mtlx;
 pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
+pub(crate) mod sampler;
 mod split;
 mod transport;
 pub(crate) use split::MAX_SPLIT;
@@ -178,6 +179,7 @@ mod kernels {
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn render(
         params: &[Settings],
+        samples: &[u32],
         materials: &[Material],
         material_ids: &[u32],
         blocks: &[Block],
@@ -238,10 +240,16 @@ mod kernels {
                 (ray, Branches::new(start, jobs, n))
             };
             branches.clear();
-            let index = if child || active.is_empty() {
-                base + i
+            let (job, branch) = if child {
+                let pixels = jobs / s.split;
+                (base + i % pixels, 1 + i / pixels)
             } else {
-                adaptive::pixel(base + i, active, s.width, s.height)
+                (base + i, 0)
+            };
+            let index = if active.is_empty() {
+                job
+            } else {
+                adaptive::pixel(job, active, s.width, s.height)
             };
             if index == u32::MAX {
                 i += workers;
@@ -255,6 +263,8 @@ mod kernels {
             } else {
                 transport::integrate(
                     index,
+                    samples,
+                    branch,
                     s,
                     materials,
                     material_ids,
@@ -404,6 +414,7 @@ fn render_configured(
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
     let params = DeviceBuffer::from_host(&stream, &[s])?;
+    let samples = DeviceBuffer::from_host(&stream, &sampler::tables(s.sampler))?;
     let terms = DeviceBuffer::from_host(&stream, &atlas.terms)?;
     let charts = DeviceBuffer::from_host(&stream, &atlas.charts)?;
     let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
@@ -517,6 +528,7 @@ fn render_configured(
                     &stream,
                     if child { &secondary } else { &primary },
                     &params,
+                    &samples,
                     &attributes,
                     &material_ids,
                     &blocks,
@@ -676,6 +688,7 @@ pub fn run(
     options: adaptive::Options,
     builder: Builder,
     bounded: bool,
+    sampler_override: Option<u32>,
     sampling: u32,
     split: u32,
     aov: u32,
@@ -699,6 +712,14 @@ pub fn run(
         );
     }
     windows.extend_from_slice(portals);
+    s.sampler = sampler_override.unwrap_or(s.sampler);
+    let name = match s.sampler {
+        sampler::PCG => "pcg",
+        sampler::SOBOL => "sobol",
+        sampler::BLUE => "sobolBn",
+        _ => return Err("unsupported USD sampler, choose --sampler pcg, sobol or sobolBn".into()),
+    };
+    println!("Sampler | {name} | frame {}", s.frame as i32);
     s.sampling = sampling;
     s.split = split;
     s.aov = aov;

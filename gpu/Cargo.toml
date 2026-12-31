@@ -17,3 +17,4 @@ openusd = { git = "https://github.com/doubleailes/openusd", rev = "d7d2a29406871
 png = "0.18"
 crust-core = { path = "../crates/crust-core" }
 crust-assets = { path = "../crates/crust-assets" }
+openqmc-rs = "0.2.4"

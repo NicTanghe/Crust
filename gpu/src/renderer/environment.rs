@@ -110,7 +110,19 @@ impl Sky<'_> {
     }
 
     #[inline]
+    #[cfg(test)]
     fn sample_map(self, s: Settings, seed: &mut u32) -> Vec3 {
+        self.map_direction(s, Default::default(), 0, seed)
+    }
+
+    #[inline]
+    fn map_direction(
+        self,
+        s: Settings,
+        seq: super::sampler::Sequence,
+        domain: u32,
+        seed: &mut u32,
+    ) -> Vec3 {
         // Multiply-high avoids losing cells on maps larger than 2^24 pixels.
         let bin = ((random_bits(seed) as u64 * self.table.len() as u64) >> 32) as u32;
         let entry = self.table[bin as usize];
@@ -121,7 +133,8 @@ impl Sky<'_> {
         };
         let row = id / s.sky_width;
         let col = id % s.sky_width;
-        let phi = TAU * (0.5 - (col as f32 + random(seed)) / s.sky_width as f32);
+        let (u, v) = seq.pair(domain, seed);
+        let phi = TAU * (0.5 - (col as f32 + u) / s.sky_width as f32);
         // Interpolate 1-cos(theta) from the nearer pole to keep subpixel
         // variation in the first and last rows of high-resolution maps.
         let south = row >= s.sky_height.div_ceil(2);
@@ -129,7 +142,7 @@ impl Sky<'_> {
         let step = 0.5 * PI / s.sky_height as f32;
         let a = (y as f32 * step).sin();
         let b = ((y + 1) as f32 * step).sin();
-        let z = 2. * (a * a + random(seed) * (b * b - a * a));
+        let z = 2. * (a * a + v * (b * b - a * a));
         let r = (z * (2. - z)).max(0.).sqrt();
         let d = Vec3::new(
             r * phi.sin(),
@@ -172,14 +185,24 @@ impl Sky<'_> {
     }
 
     #[inline]
-    pub fn sample(self, s: Settings, lights: Lights, p: Vec3, q: f32, seed: &mut u32) -> Vec3 {
+    pub fn sample(
+        self,
+        s: Settings,
+        lights: Lights,
+        p: Vec3,
+        q: f32,
+        seq: super::sampler::Sequence,
+        domain: u32,
+        seed: &mut u32,
+    ) -> Vec3 {
         if !self.table.is_empty() && (lights.portals.is_empty() || random(seed) < q) {
-            return self.sample_map(s, seed);
+            return self.map_direction(s, seq, domain, seed);
         }
         let index =
             ((random(seed) * lights.portals.len() as f32) as usize).min(lights.portals.len() - 1);
         let portal = lights.portals[index];
-        let delta = portal.p + portal.u * random(seed) + portal.v * random(seed) - p;
+        let (u, v) = seq.pair(domain, seed);
+        let delta = portal.p + portal.u * u + portal.v * v - p;
         if delta.length_squared() <= EPS * EPS {
             return Vec3::ZERO;
         }
