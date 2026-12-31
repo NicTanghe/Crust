@@ -125,7 +125,9 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec
     let cam = scene.camera;
     Ok((
         Settings {
+            sampling: crate::renderer::MIS,
             bounded: 1,
+            cutouts: atlas.has_cutouts() as u32,
             aov: 0,
             sky_emission,
             sky_width,

@@ -6,12 +6,16 @@ use super::{
     transport::{product, random},
 };
 use crate::vec3::Vec3;
+mod allocate;
 mod bake;
 mod compile;
 pub(super) mod filter;
+mod micromap;
+mod opacity;
 mod program;
-use program::{Bindings, LIMIT, Slots};
+use program::{Bindings, Slots};
 pub(crate) use program::{Instruction, Tile, Value};
+pub(super) use program::{LOCAL, Spill};
 
 pub(crate) const GRAPH: u32 = 16;
 const MIX: u32 = 10;
@@ -29,12 +33,15 @@ pub(crate) struct Atlas {
     pub code: Vec<Instruction>,
     pub texels: Vec<Value>,
     pub tiles: Vec<Tile>,
+    pub cells: Vec<u32>,
+    pub peak: u32,
     images: std::collections::HashMap<usize, (u32, u32)>,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Chart {
+    coverage: opacity::Coverage,
     origin: Vec3,
     du: Vec3,
     dv: Vec3,
@@ -69,6 +76,9 @@ pub(crate) struct Param {
     normal: Vec3,
     f82: Vec3,
     alpha: f32,
+    alpha_y: f32,
+    rotation: f32,
+    tangent: Vec3,
     ior: f32,
     weight: f32,
 }
@@ -81,9 +91,26 @@ pub(super) struct Maps<'a> {
     pub code: &'a [Instruction],
     pub texels: &'a [Value],
     pub tiles: &'a [Tile],
+    pub cells: &'a [u32],
+    pub spill: Spill,
 }
 
 impl Param {
+    #[inline]
+    fn frame(self, t: Vec3) -> super::ggx::Frame {
+        let tangent = if self.tangent.length_squared() > 1e-12 {
+            self.tangent
+        } else {
+            t
+        };
+        super::ggx::Frame::new(
+            self.normal,
+            tangent,
+            self.rotation,
+            self.alpha,
+            self.alpha_y,
+        )
+    }
     #[inline]
     fn lerp(self, b: Self, t: f32) -> Self {
         let s = 1. - t;
@@ -92,6 +119,9 @@ impl Param {
             normal: self.normal * s + b.normal * t,
             f82: self.f82 * s + b.f82 * t,
             alpha: self.alpha * s + b.alpha * t,
+            alpha_y: self.alpha_y * s + b.alpha_y * t,
+            tangent: self.tangent * s + b.tangent * t,
+            rotation: self.rotation * s + b.rotation * t,
             ior: self.ior * s + b.ior * t,
             weight: self.weight * s + b.weight * t,
         }
@@ -167,7 +197,6 @@ impl Maps<'_> {
         view: Vec3,
         n: &mut Vec3,
         exiting: bool,
-        bounded: bool,
         mut weight: Vec3,
         seed: &mut u32,
         aov: u32,
@@ -176,7 +205,7 @@ impl Maps<'_> {
         let chart = self.charts[(material.kind - GRAPH) as usize];
         let geom = *n;
         let (u, v, t) = chart.coordinates(hit, if exiting { -geom } else { geom });
-        let mut slots = [Value([0.; 4]); LIMIT];
+        let mut slots = Slots::new(self.spill);
         let footprint = chart.footprint(if exiting { -geom } else { geom }, t, view, diameter);
         self.evaluate(chart, &mut slots, hit, view, geom, t, u, v, footprint);
         let mut id = chart.root;
@@ -214,24 +243,26 @@ impl Maps<'_> {
                     let interface = Material {
                         kind: DIELECTRIC,
                         ior: p.ior,
-                        alpha: p.alpha,
+                        alpha: p.alpha.max(p.alpha_y),
                         color: Vec3::ZERO,
                         f82: Vec3::ZERO,
                         diffuse_roughness: 0.,
                     };
-                    match interface.scatter(view, shading, exiting, bounded, weight, seed) {
+                    match interface.scatter(view, shading, p.frame(t), weight, seed) {
                         Scatter::Diffuse(w) => {
                             weight = w;
                             coat = p.ior;
                         }
-                        Scatter::Specular {
-                            direction,
-                            weight: w,
-                        } => {
-                            material.alpha = p.alpha;
+                        Scatter::Specular { frame, weight: w } => {
+                            *material = interface;
+                            *n = shading;
                             return Scatter::Specular {
-                                direction,
-                                weight: product(w, p.color),
+                                frame,
+                                weight: if top.kind == METAL {
+                                    w
+                                } else {
+                                    product(w, p.color)
+                                },
                             };
                         }
                         Scatter::Absorbed => return Scatter::Absorbed,
@@ -258,7 +289,7 @@ impl Maps<'_> {
             *material = Material {
                 kind: node.kind,
                 color: p.color,
-                alpha: p.alpha,
+                alpha: p.alpha.max(p.alpha_y),
                 ior: if node.kind == MATTE
                     || node.kind == super::material::OREN
                     || node.kind == super::material::BURLEY
@@ -287,7 +318,7 @@ impl Maps<'_> {
                 material.color = Vec3::ZERO;
                 weight = product(weight, p.color);
             }
-            return material.scatter(view, *n, exiting, bounded, weight, seed);
+            return material.scatter(view, *n, p.frame(t), weight, seed);
         }
     }
 }
@@ -315,6 +346,27 @@ mod tests {
         })?;
         assert!(pixels.iter().all(|p| p.length_squared().is_finite()));
         Ok(pixels)
+    }
+
+    #[test]
+    fn cuda_anisotropic_coat_metal_and_glass() -> Result<()> {
+        let file = "../samples/materialx_anisotropic.usda";
+        let (_, _, _, atlas) = scene::load_scene(Path::new(file), 2)?;
+        for kind in [METAL, DIELECTRIC, GLASS] {
+            let node = atlas.nodes.iter().find(|node| node.kind == kind).unwrap();
+            let p = atlas.values[node.offset as usize];
+            assert!((p.alpha - p.alpha_y).abs() > 0.05);
+            if kind == METAL {
+                assert!(p.rotation.abs() > 0.5);
+            } else {
+                assert_eq!(p.tangent, Vec3::X);
+            }
+        }
+        let pixels = render(file, 0)?;
+        for x in [32, 80, 128] {
+            assert!(pixels[45 * 160 + x].length_squared() > 0.);
+        }
+        Ok(())
     }
 
     #[test]

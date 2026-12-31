@@ -9,7 +9,9 @@ use crate::{ray::Ray, vec3::Vec3};
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Settings {
+    pub sampling: u32,
     pub bounded: u32,
+    pub cutouts: u32,
     pub aov: u32,
     pub sky_emission: Vec3,
     pub sky_width: u32,
@@ -92,60 +94,221 @@ pub(super) fn around(axis: Vec3, cos: f32, seed: &mut u32) -> Vec3 {
     axis * cos + (u * phi.cos() + v * phi.sin()) * (1. - cos * cos).sqrt()
 }
 
-// Sample the solid angle subtended by the spherical emitter. The reciprocal
-// PDF is 2*pi*(1-cos_max), cancelling pi in the Lambertian BRDF.
+#[derive(Clone, Copy)]
+struct Visibility<'a> {
+    world: &'a World<'a>,
+    maps: Maps<'a>,
+    materials: &'a [Material],
+    ids: &'a [u32],
+    cutouts: bool,
+    diameter: f32,
+    spread: f32,
+}
+
+impl Visibility<'_> {
+    #[inline]
+    fn trace(self, ray: &mut Ray, normal: &mut Vec3, seed: &mut u32, any: bool) -> u32 {
+        let view = -ray.direction;
+        super::bvh::trace_with(
+            ray,
+            self.world.nodes,
+            self.world.blocks,
+            normal,
+            any,
+            seed,
+            |id, p, t, n, rng| {
+                let kind = self.materials[self.ids[id as usize] as usize].kind;
+                self.maps
+                    .present(kind, p, view, n, self.diameter + self.spread * t, rng)
+            },
+        )
+    }
+
+    #[inline]
+    fn closest(self, ray: &mut Ray, normal: &mut Vec3, seed: &mut u32) -> u32 {
+        if self.cutouts {
+            self.trace(ray, normal, seed, false)
+        } else {
+            self.world.closest(ray, normal)
+        }
+    }
+
+    #[inline]
+    fn blocked(self, mut ray: Ray, seed: &mut u32) -> bool {
+        if !self.cutouts {
+            return self.world.occluded(ray);
+        }
+        let mut normal = Vec3::ZERO;
+        self.trace(&mut ray, &mut normal, seed, true) != u32::MAX
+    }
+}
+
+pub(crate) const MIS: u32 = 0;
+pub(crate) const LIGHT: u32 = 1;
+pub(crate) const BSDF: u32 = 2;
+
+/// One sample per technique. Form the ratio with the larger PDF below
+/// the fraction bar so a concentrated glossy lobe cannot overflow.
+#[inline]
+fn power(a: f32, b: f32) -> f32 {
+    if b <= 0. {
+        return 1.;
+    }
+    if a >= b {
+        let r = b / a;
+        1. / (1. + r * r)
+    } else {
+        let r = a / b;
+        r * r / (1. + r * r)
+    }
+}
+
+#[inline]
+fn sphere_span(r: f32, d2: f32) -> f32 {
+    let ratio = r * r / d2;
+    ratio / (1. + (1. - ratio).max(0.).sqrt())
+}
+
+/// Joint light density per steradian, shared by NEE and emitter hits.
+/// A future tree must supply the same selection PMF in both directions.
+#[inline]
+fn light_pdf(s: Settings, p: Vec3, wi: Vec3, d: f32, selection: f32) -> f32 {
+    if s.radius > 0. {
+        let d2 = (s.light - p).length_squared();
+        if d2 <= s.radius * s.radius {
+            return 0.;
+        }
+        return selection / (core::f32::consts::TAU * sphere_span(s.radius, d2));
+    }
+    let projected = -s.light_normal.dot(wi) * s.edge_u.cross(s.edge_v).length();
+    if projected <= 0. {
+        return 0.;
+    }
+    selection * d * d / projected
+}
+
+#[derive(Clone, Copy)]
+struct Lobe {
+    material: Material,
+    view: Vec3,
+    n: Vec3,
+    frame: super::ggx::Frame,
+    glossy: bool,
+    eta: f32,
+    bounded: bool,
+}
+
+impl Lobe {
+    #[inline]
+    fn pdf(self, wi: Vec3) -> f32 {
+        if self.glossy {
+            self.frame.evaluate(self.view, wi, self.bounded, self.eta).0
+        } else {
+            self.material.diffuse_pdf(self.view, self.n, wi)
+        }
+    }
+
+    /// BSDF times absolute cosine, and the matching conditional density.
+    #[inline]
+    fn eval(self, wi: Vec3, weight: Vec3) -> (Vec3, f32) {
+        if self.glossy {
+            let (pdf, g, c) = self.frame.evaluate(self.view, wi, self.bounded, self.eta);
+            if pdf <= 0. {
+                return (Vec3::ZERO, 0.);
+            }
+            (
+                self.material
+                    .specular_weight(self.frame, self.view, weight, g, c)
+                    * pdf,
+                pdf,
+            )
+        } else {
+            let cos = self.n.dot(wi).max(0.);
+            let f = self.material.diffuse(self.view, self.n, wi);
+            (
+                product(weight, f) * (cos * self.material.escape(cos) / core::f32::consts::PI),
+                self.pdf(wi),
+            )
+        }
+    }
+
+    #[inline]
+    fn sample(self, weight: Vec3, seed: &mut u32) -> (Vec3, Vec3) {
+        if !self.glossy {
+            return self
+                .material
+                .sample_diffuse(self.view, self.n, weight, seed);
+        }
+        if self.eta > 0. {
+            let (out, g) = self.frame.glass(self.view, self.eta, seed);
+            return (out, weight * g);
+        }
+        let (out, g, c) = if self.material.alpha > 0. {
+            self.frame
+                .reflection(self.view, self.bounded, random(seed), random(seed))
+        } else {
+            (
+                (-self.view).reflect(self.n).normalize(),
+                1.,
+                self.view.dot(self.n),
+            )
+        };
+        (
+            out,
+            self.material
+                .specular_weight(self.frame, self.view, weight, g, c),
+        )
+    }
+}
+
 #[inline]
 fn illumination(
     p: Vec3,
-    n: Vec3,
-    material: Material,
-    view: Vec3,
+    side: Vec3,
+    lobe: Lobe,
+    weight: Vec3,
     s: Settings,
-    world: &World<'_>,
+    visibility: Visibility<'_>,
     seed: &mut u32,
 ) -> Vec3 {
-    if s.radius == 0. {
-        // Uniform surface sample on a rectangular emitter, converted to solid angle.
+    let (wi, d) = if s.radius == 0. {
         let delta = s.light + s.edge_u * random(seed) + s.edge_v * random(seed) - p;
-        let d2 = delta.length_squared();
-        if d2 <= EPS * EPS {
+        let d = delta.length();
+        if d <= EPS {
             return Vec3::ZERO;
         }
-        let d = d2.sqrt();
-        let wi = delta * (1. / d);
-        let receive = n.dot(wi);
-        let emit = -s.light_normal.dot(wi);
-        if receive <= 0. || emit <= 0. || world.occluded(Ray::new(p, wi, EPS, d - EPS)) {
-            return Vec3::ZERO;
-        }
-        let area = s.edge_u.cross(s.edge_v).length();
-        return product(s.emission, material.diffuse(view, n, wi))
-            * (receive * material.escape(receive) * emit * area / (std::f32::consts::PI * d2));
-    }
-    let to_light = s.light - p;
-    let d2 = to_light.length_squared();
-    if d2 <= s.radius * s.radius {
-        return Vec3::ZERO;
-    }
-    let ratio = s.radius * s.radius / d2;
-    let span = ratio / (1. + (1. - ratio).sqrt());
-    let wi = around(to_light * (1. / d2.sqrt()), 1. - random(seed) * span, seed);
-    let cosine = n.dot(wi);
-    if cosine <= 0. {
-        return Vec3::ZERO;
-    }
-    let mut shadow = Ray::new(p, wi, EPS, f32::INFINITY);
-    let end = sphere_distance(shadow, s.light, s.radius);
-    if end == f32::INFINITY {
-        return Vec3::ZERO;
-    }
-    shadow.t_max = end - EPS;
-    if world.occluded(shadow) {
-        Vec3::ZERO
+        (delta * (1. / d), d)
     } else {
-        product(s.emission, material.diffuse(view, n, wi))
-            * (2. * span * cosine * material.escape(cosine))
+        let delta = s.light - p;
+        let d2 = delta.length_squared();
+        if d2 <= s.radius * s.radius {
+            return Vec3::ZERO;
+        }
+        let span = sphere_span(s.radius, d2);
+        let wi = around(delta * (1. / d2.sqrt()), 1. - random(seed) * span, seed);
+        let d = sphere_distance(Ray::new(p, wi, EPS, f32::INFINITY), s.light, s.radius);
+        if d < EPS || d == f32::INFINITY {
+            return Vec3::ZERO;
+        }
+        (wi, d)
+    };
+    if side.dot(wi) <= 0. {
+        return Vec3::ZERO;
     }
+    let light = light_pdf(s, p, wi, d, 1.);
+    if light <= 0. {
+        return Vec3::ZERO;
+    }
+    let (f, bsdf) = lobe.eval(wi, weight);
+    if f == Vec3::ZERO || visibility.blocked(Ray::new(p, wi, EPS, d - EPS), seed) {
+        return Vec3::ZERO;
+    }
+    let w = if s.sampling == MIS {
+        power(light, bsdf)
+    } else {
+        1.
+    };
+    product(s.emission, f) * (w / light)
 }
 
 #[inline]
@@ -197,17 +360,24 @@ fn sample(
         direct: Vec3::ZERO,
     };
     let mut weight = Vec3::new(1., 1., 1.);
-    // Diffuse next-event estimation already accounts for emitter hits.
-    // Camera and specular rays still need to see the light directly.
-    let mut count_emitter = true;
+    let mut previous_pdf = 0.;
+    let mut compete = false;
     let dome = s.sky_width > 0;
     for depth in 0..=s.depth {
         let mut normal = Vec3::ZERO;
-        let id = world.closest(&mut ray, &mut normal);
+        let visibility = Visibility {
+            world,
+            maps,
+            materials,
+            ids: material_ids,
+            cutouts: s.cutouts != 0,
+            diameter,
+            spread,
+        };
+        let id = visibility.closest(&mut ray, &mut normal, seed);
         let data_pass = s.aov >= 1 && s.aov <= 3;
         let primary_light = depth == 0 && (data_pass || s.aov == 4 || s.aov == 5);
         if s.radius >= 0. {
-            // Light hits after a diffuse bounce are already covered by direct sampling.
             let light_t = if s.radius > 0. {
                 sphere_distance(ray, s.light, s.radius)
             } else {
@@ -216,14 +386,23 @@ fn sample(
                 a.min(b)
             };
             if light_t >= ray.t_min && light_t < ray.t_max {
-                if !primary_light
-                    && count_emitter
-                    && (s.radius > 0. || s.light_normal.dot(ray.direction) < 0.)
-                {
-                    let emission = product(weight, s.emission);
+                if !primary_light && (s.radius > 0. || s.light_normal.dot(ray.direction) < 0.) {
+                    let w = if compete {
+                        let light = light_pdf(s, ray.origin, ray.direction, light_t, 1.);
+                        if light <= 0. {
+                            1.
+                        } else if s.sampling == LIGHT {
+                            0.
+                        } else {
+                            power(previous_pdf, light)
+                        }
+                    } else {
+                        1.
+                    };
+                    let emission = product(weight, s.emission) * w;
                     result.beauty = result.beauty + emission;
                     if depth <= 1 {
-                        result.direct = emission;
+                        result.direct = result.direct + emission;
                     }
                 }
                 break;
@@ -262,7 +441,6 @@ fn sample(
                 view,
                 &mut normal,
                 exiting,
-                s.bounded != 0,
                 weight,
                 seed,
                 s.aov,
@@ -275,64 +453,93 @@ fn sample(
             if s.aov == 2 {
                 debug = (normal + Vec3::new(1., 1., 1.)) * 0.5;
             }
-            material.scatter(view, normal, exiting, s.bounded != 0, weight, seed)
+            material.scatter(
+                view,
+                normal,
+                super::ggx::Frame::new(normal, Vec3::ZERO, 0., material.alpha, material.alpha),
+                weight,
+                seed,
+            )
         };
         if data_pass {
             result.beauty = debug;
             result.direct = debug;
             break;
         }
-        match event {
+        let (glossy, frame, next) = match event {
             Scatter::Absorbed => break,
-            Scatter::Specular {
-                direction,
-                weight: next,
-            } => {
-                if depth == 0 && s.aov == 4 {
-                    break;
-                }
-                if material.kind != super::material::GLASS && direction.dot(geom) < 0. {
-                    break;
-                }
-                weight = next;
-                spread = (spread + material.alpha).min(1.);
-                count_emitter = true;
-                let origin = if direction.dot(geom) >= 0. {
-                    p
-                } else {
-                    hit - geom * EPS
-                };
-                ray = Ray::new(origin, direction, EPS, f32::INFINITY);
-                continue;
-            }
-            Scatter::Diffuse(next) => {
-                if depth == 0 && s.aov == 5 {
-                    break;
-                }
-                weight = next;
-                spread = 1.;
-                count_emitter = false;
-            }
+            Scatter::Specular { frame, weight } => (true, frame, weight),
+            Scatter::Diffuse(w) => (
+                false,
+                super::ggx::Frame::new(normal, Vec3::ZERO, 0., 0., 0.),
+                w,
+            ),
+        };
+        if depth == 0 && ((glossy && s.aov == 4) || (!glossy && s.aov == 5)) {
+            break;
         }
-        if s.radius >= 0. {
-            let direct = product(
-                weight,
-                illumination(p, normal, material, view, s, world, seed),
-            );
+        let eta = if material.kind == super::material::GLASS {
+            if exiting {
+                1. / material.ior
+            } else {
+                material.ior
+            }
+        } else {
+            0.
+        };
+        let lobe = Lobe {
+            material,
+            view,
+            n: normal,
+            frame,
+            glossy,
+            eta,
+            bounded: s.bounded != 0,
+        };
+        let delta = glossy && (material.alpha == 0. || eta == 1.);
+        compete = s.radius >= 0. && !delta && s.sampling != BSDF;
+        spread = if glossy {
+            (spread + material.alpha).min(1.)
+        } else {
+            1.
+        };
+        if compete {
+            let shadow = Visibility {
+                diameter,
+                spread,
+                ..visibility
+            };
+            let mut direct = illumination(p, geom, lobe, next, s, shadow, seed);
+            if eta > 0. {
+                // Refraction starts on the opposite side of the geometric surface.
+                direct =
+                    direct + illumination(hit - geom * EPS, -geom, lobe, next, s, shadow, seed);
+            }
             if depth == 0 {
                 result.direct = direct;
             }
             result.beauty = result.beauty + direct;
-            if !dome && depth + 1 == s.depth {
+            if s.sampling == LIGHT && !dome && depth + 1 == s.depth {
                 break;
             }
         }
-        let (bounce, next) = material.sample_diffuse(view, normal, weight, seed);
-        if geom.dot(bounce) <= 0. || normal.dot(bounce) <= 0. {
+        let (bounce, next) = lobe.sample(next, seed);
+        if next == Vec3::ZERO || (eta == 0. && (geom.dot(bounce) <= 0. || normal.dot(bounce) <= 0.))
+        {
             break;
         }
+        previous_pdf = if compete && s.sampling == MIS {
+            lobe.pdf(bounce)
+        } else {
+            0.
+        };
         weight = next;
-        ray = Ray::new(p, bounce, EPS, f32::INFINITY);
+        let origin = if geom.dot(bounce) >= 0. {
+            p
+        } else {
+            hit - geom * EPS
+        };
+        ray = Ray::new(origin, bounce, EPS, f32::INFINITY);
     }
     if s.aov == 6 {
         result.beauty = result.direct;

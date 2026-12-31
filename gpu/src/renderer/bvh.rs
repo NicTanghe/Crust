@@ -1,11 +1,13 @@
 //! Haydel et al. (HPG 2026), sections 3–4. A merged group keeps all its
 //! parent boxes but has exactly one destination and one traversal entry.
-use super::{Ray, Surface, Vec3, sphere_distance};
+#[cfg(test)]
+use super::sphere_distance;
+use super::{Ray, Surface, Vec3};
 mod build;
 pub(crate) use build::Builder;
 pub(super) use build::build;
 mod trace;
-pub(super) use trace::trace;
+pub(super) use trace::{trace, trace_with};
 
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]

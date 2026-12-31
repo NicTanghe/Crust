@@ -22,6 +22,9 @@ fn parameter(node: &Closure, slots: &[Val]) -> Result<Param> {
         weight: 1.,
         ior: 0.,
         alpha: 0.,
+        alpha_y: 0.,
+        rotation: 0.,
+        tangent: Vec3::ZERO,
         f82: Vec3::ZERO,
     };
     match node {
@@ -30,12 +33,14 @@ fn parameter(node: &Closure, slots: &[Val]) -> Result<Param> {
             if let Some(i) = l.normal {
                 p.normal = rgb(i);
             }
-            let rough = |i| -> Result<f32> {
+            p.tangent = l.tangent.map_or(Vec3::ZERO, rgb);
+            p.rotation = l.rotation.map_or(0., scalar);
+            let rough = |i| {
                 let r = get(i);
-                if r.arity > 1 && (r.v[0] - r.v[1]).abs() > 1e-5 {
-                    return Err("MaterialX anisotropic GGX requires separate axes".into());
-                }
-                Ok(r.x().clamp(0., 1.))
+                (
+                    r.x().clamp(0., 1.),
+                    if r.arity > 1 { r.v[1] } else { r.x() }.clamp(0., 1.),
+                )
             };
             match l.bsdf {
                 Bsdf::Diffuse {
@@ -52,7 +57,7 @@ fn parameter(node: &Closure, slots: &[Val]) -> Result<Param> {
                     ..
                 } => {
                     p.ior = scalar(ior);
-                    p.alpha = rough(roughness)?;
+                    (p.alpha, p.alpha_y) = rough(roughness);
                     p.color = rgb(tint);
                     if !p.ior.is_finite() || p.ior < 1. {
                         return Err("Unsupported MaterialX dielectric IOR".into());
@@ -73,7 +78,7 @@ fn parameter(node: &Closure, slots: &[Val]) -> Result<Param> {
                     let schlick = f0 + (Vec3A::ONE - f0) * x.powi(5);
                     p.color = vec(f0);
                     p.f82 = vec((schlick - edge) * (7. / x.powi(6)));
-                    p.alpha = rough(roughness)?;
+                    (p.alpha, p.alpha_y) = rough(roughness);
                 }
                 Bsdf::Schlick {
                     color0,
@@ -88,7 +93,7 @@ fn parameter(node: &Closure, slots: &[Val]) -> Result<Param> {
                         return Err("MaterialX requires Schlick F90=white and exponent 5".into());
                     }
                     p.color = rgb(color0);
-                    p.alpha = rough(roughness)?;
+                    (p.alpha, p.alpha_y) = rough(roughness);
                     p.f82 = super::super::fresnel::coefficient(p.color, rgb(color82));
                 }
                 _ => {
@@ -119,11 +124,8 @@ impl Atlas {
         shape: &Shape,
         size: u32,
     ) -> Result<Chart> {
-        if closures.opacity.is_some() || !closures.emission.is_empty() || closures.volume.is_some()
-        {
-            return Err(
-                "MaterialX currently requires opaque coverage, no emission and no volume".into(),
-            );
+        if !closures.emission.is_empty() || closures.volume.is_some() {
+            return Err("MaterialX currently requires no emission and no volume".into());
         }
         for op in &program.ops {
             match op {
@@ -138,7 +140,40 @@ impl Atlas {
                 _ => {}
             }
         }
-        let (first, instructions) = self.compile(program, closures)?;
+        let coverage = self.coverage(program, closures.opacity)?;
+        let reads_chart = program.reads_chart();
+        // Keep visibility operations out of the BSDF evaluator.
+        let mut shading = closures.clone();
+        shading.opacity = None;
+        // Flattening can leave the unselected branches of a constant mix.
+        let mut live = vec![false; shading.nodes.len()];
+        live[shading.root.ok_or("Missing MaterialX BSDF")? as usize] = true;
+        for (i, node) in shading.nodes.iter().enumerate().rev() {
+            if !live[i] {
+                continue;
+            }
+            match *node {
+                Closure::Layer { top: a, base: b }
+                | Closure::Mix { fg: a, bg: b, .. }
+                | Closure::Add { a, b } => {
+                    live[a as usize] = true;
+                    live[b as usize] = true;
+                }
+                Closure::Multiply { input, .. } => live[input as usize] = true,
+                _ => {}
+            }
+        }
+        for (node, used) in shading.nodes.iter_mut().zip(live) {
+            if !used {
+                *node = Closure::Empty;
+            }
+        }
+        let mut roots = Vec::new();
+        shading.for_each_slot(|s| roots.push(*s));
+        let (shading_program, remap) = program.optimize(&roots);
+        shading.for_each_slot(|s| *s = remap[*s as usize].expect("shading root survives"));
+        let (program, closures) = (&shading_program, &shading);
+        let (first, instructions, registers) = self.compile(program, closures, None)?;
         let native = instructions != 0;
         let resolution = if !native && program.reads_chart() {
             size
@@ -146,9 +181,7 @@ impl Atlas {
             1
         };
         let (mut lo, mut hi) = ([0., 0.], [1., 1.]);
-        if program.reads_chart()
-            && let Shape::Mesh { uvs, .. } = shape
-        {
+        if reads_chart && let Shape::Mesh { uvs, .. } = shape {
             let corners = uvs
                 .as_ref()
                 .ok_or("MaterialX texture requires mesh primvars:st")?;
@@ -178,6 +211,7 @@ impl Atlas {
         let base = self.nodes.len() as u32;
         let root = base + closures.root.ok_or("Missing MaterialX BSDF")?;
         let mut active = Vec::new();
+        let mut coats = vec![None; closures.nodes.len()];
         for (i, node) in closures.nodes.iter().enumerate() {
             let (kind, a, b) = match node {
                 Closure::Leaf(l) => (
@@ -217,7 +251,33 @@ impl Atlas {
                 ),
                 Closure::Layer { top, base: lower } => {
                     if self.nodes[(base + *top) as usize].kind != DIELECTRIC {
-                        return Err("MaterialX layer requires a dielectric top".into());
+                        // glTF expresses its dielectric coating as neutral F0.
+                        let Closure::Leaf(l) = &closures.nodes[*top as usize] else {
+                            return Err("Expected dielectric coating".into());
+                        };
+                        let Bsdf::Schlick {
+                            color0, color82, ..
+                        } = l.bsdf
+                        else {
+                            return Err("Expected dielectric coating".into());
+                        };
+                        let constant = |s: u32| {
+                            program
+                                .consts
+                                .get(s as usize)
+                                .map(|v| v.rgb())
+                                .ok_or("Varying glTF coating F0")
+                        };
+                        let f = constant(color0)?;
+                        if f.x != f.y
+                            || f.y != f.z
+                            || !(0.0..1.).contains(&f.x)
+                            || constant(color82)? != Vec3A::ONE
+                        {
+                            return Err("Expected neutral dielectric F0 and white edge tint".into());
+                        }
+                        let r = f.x.sqrt();
+                        coats[*top as usize] = Some((1. + r) / (1. - r));
                     }
                     (LAYER, base + *top, base + *lower)
                 }
@@ -235,12 +295,16 @@ impl Atlas {
                 self.values
                     .resize(offset + count, parameter(&Closure::Empty, &[])?);
             }
+            let mut bindings = compile::bindings(node, program.consts.len());
+            if native {
+                bindings.visit(|r| *r = 1 + registers[(*r - 1) as usize]);
+            }
             self.nodes.push(Node {
                 kind,
                 a,
                 b,
                 offset: offset as u32,
-                bindings: compile::bindings(node, program.consts.len()),
+                bindings,
             });
         }
         let mut slots = Vec::new();
@@ -276,10 +340,15 @@ impl Atlas {
                 return Err("MaterialX thin-walled surfaces are unsupported".into());
             }
             for &(i, offset) in &active {
-                self.values[offset + j] = parameter(&closures.nodes[i], &slots)?;
+                let mut p = parameter(&closures.nodes[i], &slots)?;
+                if let Some(ior) = coats[i] {
+                    p.ior = ior;
+                }
+                self.values[offset + j] = p;
             }
         }
         Ok(Chart {
+            coverage,
             origin: Vec3::ZERO,
             du: Vec3::ZERO,
             dv: Vec3::ZERO,

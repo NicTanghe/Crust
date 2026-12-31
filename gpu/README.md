@@ -11,14 +11,20 @@ mode selection until the RGB renderer is working.
 
 | Feature | Status |
 |---|---|
-| GGX roughness and microfacets, bounded and spherical-cap VNDF sampling | Implemented |
+| Isotropic and anisotropic GGX, bounded and spherical-cap VNDF sampling | Implemented for the supported MaterialX reflection and RT closures |
 | F82 metal and exact dielectric Fresnel | Implemented |
 | Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
 | EON rough diffuse and CLTC sampling | Implemented |
+| Direct lighting MIS | Power heuristic for one sphere or rectangle and BSDF samples |
+| [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Planned. Decorrelate early splits and merge deeper paths into a flat queue. |
+| [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | Planned. Start with a flat light list and selection probabilities, then add iterative tree sampling. |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
 | Multiple scattering inside rough glass | Planned |
 | Material system | MaterialX subset, constant OpenPBR and preview materials |
+| MaterialX opacity | Any-hit traversal and conservative software opacity micromaps |
+| MaterialX graph evaluation | Last-use slot allocation, common expression reuse and GPU spill storage |
 | AOVs | Beauty, direct, albedo, normal, UV, diffuse and specular |
+| Specialised GPU shader compilation | Later. Compile frequently used MaterialX graphs into dedicated GPU code and retain the interpreter for other graphs. |
 | Spectral rendering | After RGB validation |
 | Dispersion from wavelength-dependent refractive indices | Planned for the spectral renderer |
 
@@ -108,8 +114,16 @@ dot products, mix, clamp, contrast, remap, invert, channel operations,
 luminance, smoothstep and comparisons. Fully constant materials bypass the
 interpreter. The render log reports instruction and tile counts.
 
-The interpreter holds 48 four-channel slots per graph including constants.
-Larger graphs and unsupported operations such as cell noise or height-to-normal
+The [slot allocator](src/renderer/mtlx/allocate.rs) combines identical
+instructions, removes unused expressions, delays constant loads and reuses
+a slot after its final read. Outputs remain live until shading consumes them.
+There is no fixed 48-instruction or 48-value limit. The first 24 live values
+use thread-local storage. Extra values use a private range of GPU scratch
+memory. The renderer reuses workers across pixels to keep scratch within
+64 MiB for ordinary graphs. These are interpreter slots. The CUDA compiler
+controls physical registers.
+
+Unsupported operations such as cell noise or height-to-normal
 can use the [UV baker](src/renderer/mtlx/bake.rs) if independent of world-space
 inputs. The importer logs this fallback and rejects incompatible dynamic graphs.
 Only the fallback uses `--bake-size` (2–4096 texels per tile edge, default 128)
@@ -117,10 +131,10 @@ and the separate 512 MiB parameter atlas limit.
 
 Supported combinations include mix, add, multiply and approximate dielectric
 layers over diffuse or metal. Diffuse models include EON, Oren–Nayar and
-Burley. Isotropic GGX supports conductors and dielectric interfaces.
+Burley. GGX supports independent tangent and bitangent roughness.
 A combined reflection/transmission dielectric is supported for closed glass.
-Separate transmission-only lobes, thin walls, cutouts, emissive materials,
-thin films, anisotropy, volumes, hair, sheen, subsurface and arbitrary
+Separate transmission-only lobes, thin walls, emissive materials,
+thin films, volumes, hair, sheen, subsurface and arbitrary
 primvar inputs are outside this subset.
 
 Choose one pass per run with `--aov`. Each can be previewed or saved as RGB PNG.
@@ -137,6 +151,65 @@ The last two passes exclude directly visible emitters and background.
 Combine contributions in linear space before tone mapping. Adding the two
 display PNGs will give an incorrect result. Mixed materials can need multiple
 samples even for the diagnostic passes.
+
+## MaterialX opacity and cutouts
+
+```bash
+cargo oxide run -- -i ../samples/materialx_cutout.usda --preview
+cargo oxide run -- -i ../samples/materialx_cutout.usda --aov albedo --preview
+```
+
+The [sample](../samples/materialx_cutout.mtlx) has a glTF checker mask,
+an OpenPBR sphere with 40% coverage and a rotated brushed conductor. Use
+the albedo pass to see the holes without lighting noise. The center sphere
+tests coverage independently on entry and exit, so about 36% of rays pass
+straight through both surfaces (0.6 × 0.6).
+
+The [visibility code](src/renderer/mtlx/opacity.rs) compiles a separate
+MaterialX program containing only the operations needed for opacity.
+Image inputs use the same mip filtering as shading. Opacity must fit the
+native interpreter. Binary values accept or reject a hit deterministically.
+Fractional values give the probability that a surface is present. A rejected
+hit leaves direction, throughput and bounce budget unchanged. [BVH traversal](src/renderer/bvh/trace.rs)
+checks opacity before shortening the ray interval. Rejected hits leave the
+stack intact, including when a sphere's far side still needs testing. Shadow
+rays stop at the first accepted surface. Opaque scenes skip opacity checks.
+This controls visibility within an RGB render. PNG output remains RGB.
+
+The [software micromap](src/renderer/mtlx/micromap.rs) packs 32×32
+two-bit cells per eligible unit UV chart, shared across the surface's
+triangles. It marks a cell transparent or opaque only when interval
+evaluation proves that result across the cell. Supported patterns include
+the checker mask and direct image lookups with their bilinear neighbours.
+Fractional cells, coordinates outside [0,1), unsupported operations and
+image footprints that may require mip filtering use the exact opacity program.
+This optimization runs entirely in software and needs no OptiX headers.
+
+## Anisotropic GGX
+
+```bash
+cargo oxide run -- -i ../samples/materialx_anisotropic.usda --preview
+```
+
+The [example](../samples/materialx_anisotropic.mtlx) shows a rotated gold
+conductor, a blue diffuse base under a rough dielectric coat and solid
+glass. The GPU uses the authored MaterialX tangent when available, otherwise
+the UV tangent or a stable perpendicular. It projects the tangent against
+the shading normal and applies the authored rotation. The two roughness
+components are GGX alpha values. The shared [frame](src/renderer/ggx.rs)
+uses the smaller axis for the [bounded reflection cap](https://yusuketokuyoshi.com/papers/2023/Bounded_VNDF_Sampling_for_Smith-GGX_Reflections.pdf#page=3)
+and the full cap for combined reflection/transmission (`scatter_mode=RT`).
+Neutral glTF coating F0 converts to a dielectric IOR.
+
+Opaque anisotropic reflections use the existing Turquin correction with
+a [directional albedo fit](tools/fit_anisotropic.py) that includes both axes
+and the viewing azimuth. Equal axes retain the isotropic fit. Across 3,000
+held-out cases the unit-reflector energy error was 0.43% RMS and 3.45%
+maximum against numerical integration. These are sampled estimates.
+The fit is for opaque reflection only. Rough glass retains single scattering.
+Reproduce the coefficients from `gpu/` with NumPy installed using
+`OPENBLAS_NUM_THREADS=1 python tools/fit_anisotropic.py` followed by
+`cargo fmt`.
 
 ## GPU texture filtering
 
@@ -186,6 +259,31 @@ After BVH construction, identical material records share a GPU table entry.
 A 32-bit index per primitive preserves the BVH's hit order. MaterialX also stores per-primitive UV data, closure nodes, instructions, image tiles and parameters.
 Scenes with all unique materials pay for the extra index without saving space.
 
+## Direct lighting and multiple importance sampling
+
+Compare the same MaterialX scene at equal sample counts. Add `--preview`
+to any command for continuous accumulation.
+
+```sh
+cargo oxide run -- -i ../samples/materialx_anisotropic.usda --sampling mis   --spp 16 -o target/mis.png
+cargo oxide run -- -i ../samples/materialx_anisotropic.usda --sampling light --spp 16 -o target/light.png
+cargo oxide run -- -i ../samples/materialx_anisotropic.usda --sampling bsdf  --spp 16 -o target/bsdf.png
+```
+
+[Transport](src/renderer/transport.rs) defaults to `mis`. After selecting a
+material lobe, the GPU samples the area light and continues the BSDF path.
+Both use the same conditional lobe and compare densities per steradian.
+Each technique gets weight `p² / (p² + q²)` when the two can reach the same
+emitter. The light density includes the selection probability, currently one.
+Rectangles use area converted to solid angle and spheres use a uniform cone.
+EON uses the full CLTC and uniform mixture. Rough glass includes Fresnel
+branch probabilities and the transmission Jacobian.
+
+`light` uses explicit samples for direct area lighting while continuing BSDF
+paths for indirect illumination. `bsdf` skips explicit light samples.
+Camera rays, delta events and dome hits keep full weight in all modes.
+The direct AOV includes both weighted contributions at the first bounce.
+
 ## Mirror reflections
 
 [The mirror example](../samples/cornellbox_mirror.usda) layers edits over
@@ -197,7 +295,7 @@ normal-incidence RGB reflectance. OpenPBR F82-tint approaches white at grazing a
 
 At a mirror the renderer follows one reflected direction. A light hit on
 that path contributes its emission, including when the mirror used the
-last surface bounce. Diffuse events keep their existing area-light sampling.
+last surface bounce. Smooth reflections retain full weight because a light sample cannot reproduce a delta event.
 Direct view includes the light seen in a single reflection.
 
 ## Rough metals
@@ -213,7 +311,7 @@ The [sampler](src/renderer/ggx.rs) uses [bounded VNDF](https://gpuopen.com/downl
 for rough opaque reflections by default. The optional `--vndf cap` selects
 [full spherical caps](https://arxiv.org/abs/2306.05044) for comparison.
 Both sample the same height-correlated Smith–GGX reflection lobe.
-Specular paths sample the BRDF alone, so small emitters can remain noisy.
+Both samplers compete with explicit area-light samples under MIS.
 
 Rough glass paths sample the full cap before choosing reflection or
 transmission. Backfacing mapped normals fall back to the geometric normal.

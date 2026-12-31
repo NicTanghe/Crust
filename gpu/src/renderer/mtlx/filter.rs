@@ -110,6 +110,13 @@ pub(super) struct Footprint {
     uv: f32,
     vv: f32,
 }
+impl Footprint {
+    #[inline]
+    pub(super) fn level_zero(self, edge: f32) -> bool {
+        edge == 0. || (self.uu + self.vv) * edge * edge < 0.999
+    }
+}
+
 impl Chart {
     #[inline]
     pub(super) fn footprint(self, n: Vec3, t: Vec3, view: Vec3, diameter: f32) -> Footprint {
@@ -305,6 +312,8 @@ mod tests {
             values: &[],
             code: &[],
             tiles: &[],
+            cells: &[],
+            spill: Default::default(),
             texels: &texels,
         };
         let sample = |uu, vv| {

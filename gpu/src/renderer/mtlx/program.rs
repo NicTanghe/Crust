@@ -3,8 +3,55 @@
 use super::*;
 use crust_core::mtlx::{BinOp, CmpOp, UnOp};
 
-pub(super) const LIMIT: usize = 48;
-pub(super) type Slots = [Value; LIMIT];
+pub(crate) const LOCAL: u32 = 24;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Spill {
+    ptr: *mut Value,
+    len: u32,
+}
+impl Spill {
+    /// SAFETY: this invocation exclusively owns len initialized values
+    /// until all its graph evaluations are complete.
+    #[inline]
+    pub(crate) unsafe fn new(ptr: *mut Value, len: u32) -> Self {
+        Self { ptr, len }
+    }
+}
+pub(super) struct Slots {
+    local: [Value; LOCAL as usize],
+    spill: Spill,
+}
+impl Slots {
+    #[inline]
+    pub(super) fn new(spill: Spill) -> Self {
+        Self {
+            local: [Value([0.; 4]); LOCAL as usize],
+            spill,
+        }
+    }
+    #[inline]
+    fn write(&mut self, i: u32, value: Value) {
+        if i < LOCAL {
+            self.local[i as usize] = value;
+        } else if i - LOCAL < self.spill.len {
+            // SAFETY: checked index into this lane's exclusive scratch range.
+            unsafe {
+                *self.spill.ptr.add((i - LOCAL) as usize) = value;
+            }
+        }
+    }
+    #[inline]
+    pub(super) fn read(&self, i: u32) -> Value {
+        if i < LOCAL {
+            self.local[i as usize]
+        } else if i - LOCAL < self.spill.len {
+            // SAFETY: allocation and lifetime as for write.
+            unsafe { *self.spill.ptr.add((i - LOCAL) as usize) }
+        } else {
+            Value([0.; 4])
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, cuda_core::DeviceCopy)]
@@ -33,6 +80,7 @@ impl Value {
 #[derive(Clone, Copy, Default, cuda_core::DeviceCopy)]
 pub(crate) struct Instruction {
     pub kind: u32,
+    pub dst: u32,
     pub args: [u32; 5],
     pub data: Value,
     pub aux: u32,
@@ -175,7 +223,7 @@ impl Maps<'_> {
         for i in 0..chart.count {
             let op = self.code[(chart.first + i) as usize];
             let [a, b, c, d, e] = op.args;
-            let x = slots[a as usize];
+            let x = slots.read(a);
             let mut out = match op.kind {
                 CONSTANT => op.data,
                 UV => Value([u, v, 0., 0.]),
@@ -190,20 +238,20 @@ impl Maps<'_> {
                     }
                 }
                 NORMAL_MAP => {
-                    let scale = slots[b as usize].0;
+                    let scale = slots.read(b).0;
                     let enc = x.rgb() * 2. - WHITE;
                     let local = Vec3::new(enc.x * scale[0], enc.y * scale[1], enc.z.max(1e-4));
                     Value::xyz(mapped(n, t, local, n))
                 }
                 EXTRACT => Value([x.0[op.aux as usize]; 4]),
-                COMBINE3 => Value([x.0[0], slots[b as usize].0[0], slots[c as usize].0[0], 0.]),
+                COMBINE3 => Value([x.0[0], slots.read(b).0[0], slots.read(c).0[0], 0.]),
                 COMBINE2 => {
                     let mut z = Value([0.; 4]);
                     for j in 0..op.lanes {
                         z.0[j as usize] = if j < op.input_lanes {
                             x.0[j as usize]
                         } else {
-                            slots[b as usize].0[(j - op.input_lanes) as usize]
+                            slots.read(b).0[(j - op.input_lanes) as usize]
                         };
                     }
                     z
@@ -211,12 +259,12 @@ impl Maps<'_> {
                 DOT | LUMA => {
                     let mut sum = 0.;
                     for j in 0..op.input_lanes {
-                        sum += x.0[j as usize] * slots[b as usize].0[j as usize];
+                        sum += x.0[j as usize] * slots.read(b).0[j as usize];
                     }
                     Value([sum, sum, sum, if op.kind == LUMA { x.0[3] } else { sum }])
                 }
                 SELECT => {
-                    let y = slots[b as usize].0[0];
+                    let y = slots.read(b).0[0];
                     let take = if op.aux == CmpOp::Greater as u32 {
                         x.0[0] > y
                     } else if op.aux == CmpOp::GreaterEq as u32 {
@@ -224,7 +272,7 @@ impl Maps<'_> {
                     } else {
                         x.0[0] == y
                     };
-                    slots[if take { c } else { d } as usize]
+                    slots.read(if take { c } else { d })
                 }
                 UNARY if op.aux == UnOp::Normalize as u32 => {
                     let mut sum = 0.;
@@ -243,7 +291,7 @@ impl Maps<'_> {
                 _ => {
                     let mut z = Value([0.; 4]);
                     for j in 0..op.lanes as usize {
-                        let (x, y, w) = (x.0[j], slots[b as usize].0[j], slots[c as usize].0[j]);
+                        let (x, y, w) = (x.0[j], slots.read(b).0[j], slots.read(c).0[j]);
                         z.0[j] = match op.kind {
                             UNARY => unary(op.aux, x),
                             BINARY => binary(op.aux, x, y),
@@ -271,8 +319,8 @@ impl Maps<'_> {
                                 }
                             }
                             REMAP => {
-                                let low = slots[d as usize].0[j];
-                                low + (slots[e as usize].0[j] - low)
+                                let low = slots.read(d).0[j];
+                                low + (slots.read(e).0[j] - low)
                                     * binary(BinOp::Div as u32, x - y, w - y)
                             }
                             _ => 0.,
@@ -284,7 +332,7 @@ impl Maps<'_> {
             if op.lanes == 1 {
                 out = Value([out.0[0]; 4]);
             }
-            slots[i as usize] = out;
+            slots.write(op.dst, out);
         }
     }
 }
@@ -299,13 +347,15 @@ pub(super) struct Bindings {
     pub normal: u32,
     pub ior: u32,
     pub tint: u32,
+    pub rotation: u32,
+    pub tangent: u32,
 }
 
 impl Bindings {
     #[inline]
     pub(super) fn apply(self, mut p: Param, slots: &Slots, multiply: bool, n: Vec3) -> Param {
         if self.color != 0 {
-            p.color = slots[(self.color - 1) as usize].rgb();
+            p.color = slots.read(self.color - 1).rgb();
             if multiply {
                 let c = p.color;
                 p.color = Vec3::new(
@@ -315,23 +365,29 @@ impl Bindings {
                 );
             }
         }
+        if self.tangent != 0 {
+            p.tangent = slots.read(self.tangent - 1).rgb();
+        }
+        if self.rotation != 0 {
+            p.rotation = slots.read(self.rotation - 1).0[0];
+        }
         if self.rough != 0 {
-            p.alpha = slots[(self.rough - 1) as usize].0[0].max(0.).min(1.);
+            p.alpha_y = slots.read(self.rough - 1).0[1].max(0.).min(1.);
+            p.alpha = slots.read(self.rough - 1).0[0].max(0.).min(1.);
         }
         if self.weight != 0 {
-            p.weight = slots[(self.weight - 1) as usize].0[0].max(0.).min(1.);
+            p.weight = slots.read(self.weight - 1).0[0].max(0.).min(1.);
         }
         if self.ior != 0 {
-            p.ior = slots[(self.ior - 1) as usize].0[0].max(1.);
+            p.ior = slots.read(self.ior - 1).0[0].max(1.);
         }
         if self.tint != 0 {
-            p.f82 =
-                super::super::fresnel::coefficient(p.color, slots[(self.tint - 1) as usize].rgb());
+            p.f82 = super::super::fresnel::coefficient(p.color, slots.read(self.tint - 1).rgb());
         }
         p.normal = if self.normal == 0 {
             n
         } else {
-            slots[(self.normal - 1) as usize].rgb()
+            slots.read(self.normal - 1).rgb()
         };
         p
     }

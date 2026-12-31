@@ -53,16 +53,40 @@ fn entry(node: &Node, i: usize, r: Ray, inv: Vec3) -> f32 {
 }
 
 #[inline]
-fn intersect(block: &Block, ray: &mut Ray, normal: &mut Vec3, any: bool) -> u32 {
+fn intersect(
+    block: &Block,
+    ray: &mut Ray,
+    normal: &mut Vec3,
+    any: bool,
+    seed: &mut u32,
+    accept: &impl Fn(u32, Vec3, f32, Vec3, &mut u32) -> bool,
+) -> u32 {
     if block.count >= SPHERE {
         let center = block.vertices[0];
-        let t = sphere_distance(*ray, center, block.vertices[1].x);
-        if t >= ray.t_min && t < ray.t_max {
-            ray.t_max = t;
-            if !any {
-                *normal = ray.at(t) - center;
+        let radius = block.vertices[1].x;
+        let delta = center - ray.origin;
+        let b = delta.dot(ray.direction);
+        let det = b * b - delta.length_squared() + radius * radius;
+        if det < 0. {
+            return u32::MAX;
+        }
+        let root = det.sqrt();
+        let mut t = b - root;
+        loop {
+            if t >= ray.t_min && t < ray.t_max {
+                let p = ray.at(t);
+                if accept(block.base, p, t, p - center, seed) {
+                    ray.t_max = t;
+                    if !any {
+                        *normal = p - center;
+                    }
+                    return block.base;
+                }
             }
-            return block.base;
+            if t >= b + root {
+                break;
+            }
+            t = b + root;
         }
         return u32::MAX;
     }
@@ -72,7 +96,10 @@ fn intersect(block: &Block, ray: &mut Ray, normal: &mut Vec3, any: bool) -> u32 
         let ab = block.vertices[block.index(3 * i + 1)] - a;
         let ac = block.vertices[block.index(3 * i + 2)] - a;
         let t = ray.triangle_distance(a, ab, ac);
-        if t >= ray.t_min && t < ray.t_max {
+        if t >= ray.t_min
+            && t < ray.t_max
+            && accept(block.base + i, ray.at(t), t, ab.cross(ac), seed)
+        {
             ray.t_max = t;
             hit = block.base + i;
             if any {
@@ -92,6 +119,25 @@ pub(in crate::renderer) fn trace(
     normal: &mut Vec3,
     any: bool,
 ) -> u32 {
+    trace_with(ray, nodes, blocks, normal, any, &mut 0, |_, _, _, _, _| {
+        true
+    })
+}
+
+// Only an accepted candidate shortens the search interval. An any-hit
+// shadow query returns immediately on the first accepted surface.
+#[inline]
+pub(in crate::renderer) fn trace_with(
+    ray: &mut Ray,
+    nodes: &[Node],
+    blocks: &[Block],
+    normal: &mut Vec3,
+    any: bool,
+    seed: &mut u32,
+    accept: impl Fn(u32, Vec3, f32, Vec3, &mut u32) -> bool,
+) -> u32 {
+    let original_max = ray.t_max;
+    let initial_seed = *seed;
     let d = ray.direction;
     let inv = Vec3::new(inverse(d.x), inverse(d.y), inverse(d.z));
     let mut stack = [0u32; STACK];
@@ -106,7 +152,14 @@ pub(in crate::renderer) fn trace(
         }
         let id = stack[len];
         if id & LEAF != 0 {
-            let h = intersect(&blocks[(id & !LEAF) as usize], ray, normal, any);
+            let h = intersect(
+                &blocks[(id & !LEAF) as usize],
+                ray,
+                normal,
+                any,
+                seed,
+                &accept,
+            );
             if h != u32::MAX {
                 if any {
                     return h;
@@ -140,8 +193,13 @@ pub(in crate::renderer) fn trace(
             }
             if len == STACK {
                 // Very deep overlapping trees must never lose a subtree.
+                // Restart the entire query so rejected fractional hits
+                // cannot receive a second chance on overflow.
+                ray.t_max = original_max;
+                *seed = initial_seed;
+                hit = u32::MAX;
                 for j in 0..blocks.len() {
-                    let h = intersect(&blocks[j], ray, normal, any);
+                    let h = intersect(&blocks[j], ray, normal, any, seed, &accept);
                     if h != u32::MAX {
                         if any {
                             return h;

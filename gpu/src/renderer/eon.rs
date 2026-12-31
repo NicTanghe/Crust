@@ -1,5 +1,5 @@
 //! Portsmouth, Kutz & Hill, EON (arXiv:2410.18026).
-//! Directions point away from the hit. Values and PDFs are scaled by pi.
+//! Directions point away from the hit. BRDF values are scaled by pi.
 use crate::vec3::Vec3;
 use core::f32::consts::{PI, TAU};
 
@@ -42,10 +42,8 @@ pub(super) fn evaluate(color: Vec3, r: f32, view: Vec3, n: Vec3, light: Vec3) ->
     )
 }
 
-/// Mixture of clipped linearly transformed cosine and uniform hemisphere.
-/// Returns a world direction and cos(theta)/(pi * mixture PDF).
 #[inline]
-pub(super) fn sample(view: Vec3, n: Vec3, r: f32, u: f32, v: f32) -> (Vec3, f32) {
+fn cltc(view: Vec3, n: Vec3, r: f32) -> (f32, f32, f32, f32, f32, f32) {
     let mu = view.dot(n).max(0.).min(1.);
     let a =
         1. + r * (0.303392 + (-0.518982 + 0.111709 * mu) * mu + (-0.276266 + 0.335918 * mu) * r);
@@ -55,19 +53,55 @@ pub(super) fn sample(view: Vec3, n: Vec3, r: f32, u: f32, v: f32) -> (Vec3, f32)
     let d = r * (0.540852 + (-1.01625 + 0.475392 * mu) * mu) / (-1.0743 + (0.0725628 + mu) * mu);
     let clip = 0.5 * (1. + 1. / (1. + d * d).sqrt());
     let uniform = r.powf(0.1) * (0.162925 + mu * (-0.372058 + mu * (0.538233 - 0.290822 * mu)));
+    (a, b, c, d, clip, uniform)
+}
+
+#[inline]
+fn axes(view: Vec3, n: Vec3) -> (Vec3, Vec3) {
+    let mut side = n.cross(view);
+    if side.length_squared() < 1e-12 {
+        side = n.cross(if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y });
+    }
+    let y = side.normalize();
+    let x = y.cross(n);
+    (x, y)
+}
+
+#[inline]
+fn clipped_pdf(wi: Vec3, a: f32, b: f32, c: f32, d: f32, clip: f32) -> f32 {
+    let adj = Vec3::new(
+        c * (wi.x - b * wi.z),
+        (a - b * d) * wi.y,
+        c * (a * wi.z - d * wi.x),
+    );
+    let ratio = c * (a - b * d) / adj.length_squared();
+    ratio * ratio * adj.z.max(0.) / clip
+}
+
+/// Full CLTC + uniform mixture density per steradian.
+#[inline]
+pub(super) fn pdf(view: Vec3, n: Vec3, r: f32, light: Vec3) -> f32 {
+    if n.dot(light) <= 0. {
+        return 0.;
+    }
+    let (a, b, c, d, clip, uniform) = cltc(view, n, r);
+    let (x, y) = axes(view, n);
+    let wi = Vec3::new(light.dot(x), light.dot(y), light.dot(n));
+    (uniform * 0.5 + (1. - uniform) * clipped_pdf(wi, a, b, c, d, clip)) / PI
+}
+
+/// Mixture of clipped linearly transformed cosine and uniform hemisphere.
+/// Returns a world direction and cos(theta)/(pi * mixture PDF).
+#[inline]
+pub(super) fn sample(view: Vec3, n: Vec3, r: f32, u: f32, v: f32) -> (Vec3, f32) {
+    let (a, b, c, d, clip, uniform) = cltc(view, n, r);
     let phi = TAU * v;
     let det = c * (a - b * d);
     let (wi, pdf) = if u < uniform {
         let z = u / uniform;
         let radius = (1. - z * z).max(0.).sqrt();
         let wi = Vec3::new(radius * phi.cos(), radius * phi.sin(), z);
-        let adj = Vec3::new(
-            c * (wi.x - b * z),
-            (a - b * d) * wi.y,
-            c * (a * z - d * wi.x),
-        );
-        let ratio = det / adj.length_squared();
-        (wi, ratio * ratio * adj.z.max(0.) / clip)
+        (wi, clipped_pdf(wi, a, b, c, d, clip))
     } else {
         let radius = ((u - uniform) / (1. - uniform)).sqrt();
         let y = radius * phi.sin();
@@ -77,12 +111,7 @@ pub(super) fn sample(view: Vec3, n: Vec3, r: f32, u: f32, v: f32) -> (Vec3, f32)
         let len = mapped.length();
         (mapped * (1. / len), z * len * len * len / (clip * det))
     };
-    let mut side = n.cross(view);
-    if side.length_squared() < 1e-12 {
-        side = n.cross(if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y });
-    }
-    let y = side.normalize();
-    let x = y.cross(n);
+    let (x, y) = axes(view, n);
     let direction = x * wi.x + y * wi.y + n * wi.z;
     (
         direction,
@@ -111,6 +140,7 @@ fn cltc_matches_hemisphere_integral_and_reciprocity() {
                     reference = reference + f * (2. * u);
                     let (l, w) = sample(view, n, r, u, v);
                     assert!(l.z >= 0. && w.is_finite() && (l.length_squared() - 1.).abs() < 1e-5);
+                    assert!((pdf(view, n, r, l) * w * PI - l.z).abs() < 2e-5);
                     sampled = sampled + evaluate(color, r, view, n, l) * w;
                 }
             }

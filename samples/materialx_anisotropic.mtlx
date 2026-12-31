@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<materialx version="1.39" colorspace="lin_rec709">
+  <standard_surface name="metal" type="surfaceshader">
+    <input name="base_color" type="color3" value="0.9, 0.62, 0.27" />
+    <input name="metalness" type="float" value="1" />
+    <input name="specular_roughness" type="float" value="0.32" />
+    <input name="specular_anisotropy" type="float" value="0.88" />
+    <input name="specular_rotation" type="float" value="0.125" />
+  </standard_surface>
+  <surfacematerial name="brush" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="metal" />
+  </surfacematerial>
+  <oren_nayar_diffuse_bsdf name="base" type="BSDF">
+    <input name="color" type="color3" value="0.04, 0.17, 0.43" />
+  </oren_nayar_diffuse_bsdf>
+  <dielectric_bsdf name="coat" type="BSDF">
+    <input name="ior" type="float" value="1.6" />
+    <input name="roughness" type="vector2" value="0.27, 0.025" />
+    <input name="tangent" type="vector3" value="1, 0, 0" />
+  </dielectric_bsdf>
+  <layer name="coated" type="BSDF">
+    <input name="top" type="BSDF" nodename="coat" />
+    <input name="base" type="BSDF" nodename="base" />
+  </layer>
+  <surface name="paint" type="surfaceshader">
+    <input name="bsdf" type="BSDF" nodename="coated" />
+  </surface>
+  <surfacematerial name="glaze" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="paint" />
+  </surfacematerial>
+  <dielectric_bsdf name="interface" type="BSDF">
+    <input name="scatter_mode" type="string" value="RT" />
+    <input name="ior" type="float" value="1.5" />
+    <input name="roughness" type="vector2" value="0.015, 0.13" />
+    <input name="tangent" type="vector3" value="1, 0, 0" />
+  </dielectric_bsdf>
+  <surface name="solid" type="surfaceshader">
+    <input name="bsdf" type="BSDF" nodename="interface" />
+  </surface>
+  <surfacematerial name="glass" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="solid" />
+  </surfacematerial>
+</materialx>

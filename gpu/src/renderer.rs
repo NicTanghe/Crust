@@ -1,4 +1,5 @@
 //! GPU RGB transport over a resolved Crust scene.
+mod anisotropic_fit;
 mod bvh;
 mod compensation;
 mod eon;
@@ -16,10 +17,12 @@ pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
 mod transport;
+use transport::Sum;
+#[cfg(test)]
+use transport::sphere_distance;
+pub(crate) use transport::{BSDF, LIGHT, MIS, Settings, Surface};
 #[cfg(test)]
 use transport::{EPS, Pixel, random};
-pub(crate) use transport::{Settings, Surface};
-use transport::{Sum, sphere_distance};
 
 struct World<'a> {
     nodes: &'a [Node],
@@ -78,14 +81,30 @@ mod kernels {
         values: &[Param],
         code: &[Instruction],
         tiles: &[Tile],
+        cells: &[u32],
         texels: &[Value],
         start: u64,
         end: u64,
+        mut scratch: DisjointSlice<Value>,
+        workers: u32,
         mut output: DisjointSlice<Sum>,
     ) {
-        let idx = thread::index_1d();
-        let i = idx.get() as u32;
-        if let Some(pixel) = output.get_mut(idx) {
+        let lane = thread::index_1d().get() as u32;
+        if lane >= workers {
+            return;
+        }
+        let stride = scratch.len() as u32 / workers;
+        let spill = if stride == 0 {
+            mtlx::Spill::default()
+        } else {
+            // SAFETY: lane < workers and stride is the quotient of the
+            // allocation size by workers. No other lane uses these values.
+            unsafe { mtlx::Spill::new(scratch.as_mut_ptr().add((lane * stride) as usize), stride) }
+        };
+        let mut i = lane;
+        while (i as usize) < output.len() {
+            // SAFETY: each lane owns one residue class modulo workers.
+            let pixel = unsafe { &mut *output.as_mut_ptr().add(i as usize) };
             let s = params[0];
             transport::integrate(
                 i,
@@ -94,10 +113,12 @@ mod kernels {
                 material_ids,
                 Maps {
                     charts,
+                    spill,
                     nodes: graph,
                     values,
                     code,
                     tiles,
+                    cells,
                     texels,
                 },
                 &World { nodes, blocks },
@@ -106,6 +127,7 @@ mod kernels {
                 end,
                 pixel,
             );
+            i += workers;
         }
     }
 }
@@ -139,6 +161,7 @@ fn render_scene(
     let charts = DeviceBuffer::from_host(&stream, &atlas.charts)?;
     let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
     let values = DeviceBuffer::from_host(&stream, &atlas.values)?;
+    let cells = DeviceBuffer::from_host(&stream, &atlas.cells)?;
     let code = DeviceBuffer::from_host(&stream, &atlas.code)?;
 
     let environment = DeviceBuffer::from_host(&stream, sky)?;
@@ -176,8 +199,16 @@ fn render_scene(
         &atlas.tiles,
         config.tex_mip && config.ray_cones,
     )?;
+    let overflow = atlas.peak.saturating_sub(mtlx::LOCAL);
+    // Cap scratch at 64 MiB by reusing lanes for large frames.
+    let workers = if overflow == 0 {
+        count
+    } else {
+        count.min((4_194_304 / overflow).max(1))
+    };
+    let mut scratch = DeviceBuffer::<Value>::zeroed(&stream, (overflow * workers) as usize)?;
     let launch = module.prepare_render(LaunchConfig1D::new(
-        count.div_ceil(BLOCK_SIZE),
+        workers.div_ceil(BLOCK_SIZE),
         BLOCK_SIZE,
         0,
     ))?;
@@ -196,9 +227,12 @@ fn render_scene(
             &values,
             &code,
             &tiles,
+            &cells,
             &texels,
             start,
             end,
+            &mut scratch,
+            workers,
             out,
         )?;
         Ok(())
@@ -241,19 +275,23 @@ pub fn run(
     spp: Option<u32>,
     builder: Builder,
     bounded: bool,
+    sampling: u32,
     aov: u32,
     bake_size: u32,
 ) -> Result<()> {
     let (mut s, geometry, sky, atlas) = super::scene::load_scene(path, bake_size)?;
+    s.sampling = sampling;
     s.aov = aov;
     if !atlas.charts.is_empty() {
         println!(
-            "MaterialX | {} UV charts | {} closure nodes | {} parameter samples | {} CUDA instructions | {} texture tiles",
+            "MaterialX | {} UV charts | {} closure nodes | {} parameter samples | {} CUDA instructions | {} texture tiles | {} peak live slots | {} micromap bytes",
             atlas.charts.len(),
             atlas.nodes.len(),
             atlas.values.len(),
             atlas.code.len(),
-            atlas.tiles.len()
+            atlas.tiles.len(),
+            atlas.peak,
+            size_of_val(atlas.cells.as_slice())
         );
     }
     s.bounded = bounded as u32;
@@ -344,6 +382,82 @@ mod tests {
             },
         )?;
         Ok(pixels)
+    }
+
+    #[test]
+    fn cuda_mis_matches_area_light_and_bsdf_estimators() -> Result<()> {
+        let (mut s, _, _) =
+            crate::scene::load(std::path::Path::new("../samples/cornellbox_guided.usda"))?;
+        s.width = 64;
+        s.height = 64;
+        s.samples = 48;
+        s.depth = 1;
+        s.eye = Vec3::ZERO;
+        s.forward = -Vec3::Z;
+        s.lower_left = -Vec3::Z;
+        s.horizontal = Vec3::ZERO;
+        s.vertical = Vec3::ZERO;
+        s.near = 0.01;
+        s.far = 20.;
+        s.sky_width = 0;
+        s.sky_height = 0;
+        let white = Vec3::new(1., 1., 1.);
+        s.emission = white;
+        s.edge_u = Vec3::X * 0.8;
+        s.edge_v = -Vec3::Y * 0.8;
+        s.light_normal = -Vec3::Z;
+        for (kind, r, radius, bounded) in [
+            (material::MATTE, 0., 0.4, 1),
+            (material::MATTE, 1., 0., 1),
+            (material::METAL, 0.5, 0.4, 1),
+            (material::METAL, 0.5, 0., 0),
+            (material::GLASS, 0.6, 0., 1),
+        ] {
+            s.bounded = bounded;
+            s.radius = radius;
+            s.light = if radius > 0. {
+                Vec3::new(0.6, 0., -1.2 + EPS)
+            } else if kind == material::GLASS {
+                s.light_normal = Vec3::Z;
+                s.edge_v = Vec3::Y * 0.8;
+                Vec3::new(-0.4, -0.4, -3.)
+            } else {
+                Vec3::new(0.2, 0.4, -1.2)
+            };
+            let plane = Surface {
+                a: Vec3::new(-4., -4., -2.),
+                b: Vec3::new(4., -4., -2.),
+                c: Vec3::new(0., 4., -2.),
+                radius: 0.,
+                material: Material {
+                    kind,
+                    color: white,
+                    alpha: r,
+                    ior: if kind == material::GLASS { 1.5 } else { 0. },
+                    f82: Vec3::ZERO,
+                    diffuse_roughness: r,
+                },
+            };
+            let mut means = [0.; 3];
+            for mode in [MIS, LIGHT, BSDF] {
+                s.sampling = mode;
+                let pixels = render(s, &[plane])?;
+                assert!(
+                    pixels
+                        .iter()
+                        .all(|p| p.beauty == p.direct && p.beauty.x.is_finite())
+                );
+                means[mode as usize] =
+                    pixels.iter().map(|p| p.beauty.x as f64).sum::<f64>() / pixels.len() as f64;
+            }
+            // Unit Lambertian plane, sphere at distance one with cos(theta)=0.8.
+            let expected = if r == 0. { 0.8 * 0.4 * 0.4 } else { means[1] };
+            assert!(
+                expected > 0.01 && means.iter().all(|x| (x - expected).abs() < 0.004),
+                "{kind} {r}: {means:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

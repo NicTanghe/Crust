@@ -85,15 +85,20 @@ impl Atlas {
         Ok(range)
     }
 
-    pub(super) fn compile(&mut self, p: &Program, c: &Closures) -> Result<(u32, u32)> {
+    pub(super) fn compile(
+        &mut self,
+        p: &Program,
+        c: &Closures,
+        output: Option<u32>,
+    ) -> Result<(u32, u32, Vec<u32>)> {
         if !p.is_well_formed() {
             return Err("Invalid MaterialX operands".into());
         }
         let dynamic = |s: u32| s as usize >= p.consts.len();
         if p.ops.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, 0, vec![]));
         }
-        let fallback = |reason: &str| -> Result<(u32, u32)> {
+        let fallback = |reason: &str| -> Result<(u32, u32, Vec<u32>)> {
             if p.ops
                 .iter()
                 .any(|op| matches!(op, Op::Normal | Op::Position | Op::ViewDirection))
@@ -103,11 +108,9 @@ impl Atlas {
                 );
             }
             eprintln!("MaterialX UV bake fallback: {reason}");
-            Ok((0, 0))
+            Ok((0, 0, vec![]))
         };
-        if p.len() > LIMIT {
-            return fallback("more than 48 slots");
-        }
+
         if c.thin_walled.is_some_and(dynamic) {
             return fallback("varying thin walls");
         }
@@ -255,35 +258,18 @@ impl Atlas {
             }
             code.push(ins);
         }
-        // The device GGX lobe has one roughness axis. Keep the existing
-        // per-texel anisotropy check unless both axes are provably identical.
-        for node in &c.nodes {
-            let Closure::Leaf(leaf) = node else { continue };
-            let rough = match leaf.bsdf {
-                Bsdf::Dielectric { roughness, .. }
-                | Bsdf::Schlick { roughness, .. }
-                | Bsdf::Conductor { roughness, .. } => roughness,
-                _ => continue,
-            };
-            if dynamic(rough) {
-                let r = code[rough as usize];
-                if r.lanes > 1
-                    && !(r.kind == CONVERT && r.input_lanes == 1)
-                    && !(r.kind == COMBINE2 && r.args[0] == r.args[1] && r.input_lanes == 1)
-                {
-                    return fallback("independent GGX roughness axes");
-                }
-            }
-        }
         for (i, op) in p.ops.iter().enumerate() {
             if let Op::Texture { tex: Some(tex), .. } = op {
                 let ins = &mut code[p.consts.len() + i];
                 (ins.args[1], ins.args[2]) = self.upload_image(tex)?;
             }
         }
-        let first = self.code.len() as u32;
-        self.code.extend(code);
-        Ok((first, p.len() as u32))
+        let mut roots = Vec::new();
+        roots.extend(output);
+        for node in &c.nodes {
+            bindings(node, p.consts.len()).visit(|r| roots.push(*r - 1));
+        }
+        Ok(self.allocate(code, &roots))
     }
 }
 
@@ -295,6 +281,8 @@ pub(super) fn bindings(node: &Closure, constants: usize) -> Bindings {
         Closure::Multiply { weight, .. } => b.color = reg(*weight),
         Closure::Leaf(l) => {
             b.weight = reg(l.weight);
+            b.tangent = l.tangent.map_or(0, reg);
+            b.rotation = l.rotation.map_or(0, reg);
             b.normal = l.normal.map_or(0, |s| s + 1);
             match l.bsdf {
                 Bsdf::Diffuse {

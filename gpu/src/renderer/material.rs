@@ -85,10 +85,10 @@ pub(super) fn palette(ordered: &[Material]) -> (Vec<Material>, Vec<u32>) {
     (unique, indices)
 }
 
-/// Diffuse events defer sampling until after next-event estimation.
+/// Select a closure once so NEE and continuation share its conditional PDF.
 pub(super) enum Scatter {
     Diffuse(Vec3),
-    Specular { direction: Vec3, weight: Vec3 },
+    Specular { frame: ggx::Frame, weight: Vec3 },
     Absorbed,
 }
 
@@ -98,27 +98,13 @@ impl Material {
         self,
         view: Vec3,
         n: Vec3,
-        exiting: bool,
-        bounded: bool,
+        frame: ggx::Frame,
         weight: Vec3,
         seed: &mut u32,
     ) -> Scatter {
         if self.kind == MATTE || self.kind == OREN || self.kind == BURLEY {
             return Scatter::Diffuse(weight);
         }
-        if self.kind == GLASS {
-            let eta = if exiting { 1. / self.ior } else { self.ior };
-            let (direction, factor) = ggx::glass(view, n, self.alpha, eta, seed);
-            return if factor > 0. {
-                Scatter::Specular {
-                    direction,
-                    weight: weight * factor,
-                }
-            } else {
-                Scatter::Absorbed
-            };
-        }
-
         let cos_v = view.dot(n);
         let mut probability = 1.;
         if self.kind == DIELECTRIC {
@@ -139,26 +125,44 @@ impl Material {
             }
         }
 
-        let (direction, factor, facet_cos) = if self.alpha > 0. {
-            ggx::reflection(view, n, self.alpha, bounded, random(seed), random(seed))
+        let weight = if self.alpha > 0. {
+            weight * (1. / probability)
         } else {
-            ((-view).reflect(n).normalize(), 1., cos_v)
+            weight
         };
-        if factor <= 0. {
-            return Scatter::Absorbed;
+        Scatter::Specular { frame, weight }
+    }
+
+    #[inline]
+    pub(super) fn specular_weight(
+        self,
+        frame: ggx::Frame,
+        view: Vec3,
+        weight: Vec3,
+        factor: f32,
+        facet_cos: f32,
+    ) -> Vec3 {
+        if self.kind == GLASS {
+            return weight * factor;
         }
-        let loss = compensation::loss_ratio(self.alpha, cos_v);
-        let weight = if self.kind == METAL {
+        let loss = frame.loss(view);
+        if self.kind == METAL {
             let f = fresnel::metal(self.color, self.f82, facet_cos);
             product(weight, compensation::metal(f, loss)) * factor
         } else if self.alpha > 0. {
-            let f = fresnel::dielectric(facet_cos, self.ior);
-            weight * (factor * compensation::scale(f, loss) / probability)
+            weight * (factor * compensation::scale(fresnel::dielectric(facet_cos, self.ior), loss))
         } else {
-            // Smooth dielectric Fresnel cancels the lobe probability.
             weight
-        };
-        Scatter::Specular { direction, weight }
+        }
+    }
+
+    #[inline]
+    pub(super) fn diffuse_pdf(self, view: Vec3, n: Vec3, light: Vec3) -> f32 {
+        if self.diffuse_roughness > 0. && self.kind != OREN && self.kind != BURLEY {
+            eon::pdf(view, n, self.diffuse_roughness, light)
+        } else {
+            n.dot(light).max(0.) / core::f32::consts::PI
+        }
     }
 
     #[inline]
