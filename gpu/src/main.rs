@@ -14,6 +14,7 @@ fn main() -> Result<()> {
     let mut intervals = false;
     let mut input = None;
     let mut output = None;
+    let mut adaptive = renderer::adaptive::Options::default();
     let mut spp = None;
     let mut sampling = None;
     let mut split = None;
@@ -31,6 +32,15 @@ fn main() -> Result<()> {
             "--intervals" => intervals = true,
             "-i" | "--input" => input = Some(args.next().ok_or("missing USD path")?),
             "--spp" => spp = Some(args.next().ok_or("missing sample count")?.parse::<u32>()?),
+            "--adaptive" => adaptive.enabled = true,
+            "--min-spp" => {
+                adaptive.enabled = true;
+                adaptive.min = Some(args.next().ok_or("missing minimum sample count")?.parse()?);
+            }
+            "--threshold" => {
+                adaptive.enabled = true;
+                adaptive.threshold = Some(args.next().ok_or("missing relative error")?.parse()?);
+            }
             "--split" => {
                 let n = args.next().ok_or("missing split count")?.parse::<u32>()?;
                 if !(1..=renderer::MAX_SPLIT).contains(&n) {
@@ -88,7 +98,7 @@ fn main() -> Result<()> {
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -102,6 +112,7 @@ fn main() -> Result<()> {
             preview,
             output.as_deref(),
             spp,
+            adaptive,
             builder.unwrap_or_default(),
             bounded.unwrap_or(true),
             sampling.unwrap_or(renderer::MIS),
@@ -110,6 +121,7 @@ fn main() -> Result<()> {
             bake.unwrap_or(128),
             &portals,
         ),
+        _ if adaptive.enabled => Err("--adaptive, --min-spp and --threshold require -i".into()),
         _ if !portals.is_empty() => Err("--portal requires -i".into()),
         _ if aov.is_some() || bake.is_some() => Err("--aov and --bake-size require -i".into()),
         _ if split.is_some() => Err("--split requires -i".into()),

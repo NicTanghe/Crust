@@ -1,0 +1,70 @@
+"""Time warmed release builds and compare display RGB against a fixed-SPP PNG."""
+
+import argparse
+import math
+import re
+import statistics
+import subprocess
+import time
+from pathlib import Path
+
+
+def rgb(path):
+    return subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-i", path, "-f", "rawvideo",
+        "-pix_fmt", "rgb24", "-",
+    ])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scene", type=Path)
+    parser.add_argument("--timing-only", action="store_true", help="skip the reference render")
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--spp", type=int, default=512)
+    parser.add_argument("--split", type=int, default=4)
+    parser.add_argument("--min-spp", type=int, default=32)
+    parser.add_argument("--threshold", type=float, default=0.05)
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    binary = Path("target/release/crust-gpu")
+    folder = Path("target/bench-adaptive")
+    folder.mkdir(exist_ok=True)
+    modes = {"fixed": binary, "adaptive": binary}
+    if args.previous:
+        modes["previous"] = args.previous
+    timings = {name: [] for name in modes}
+
+    def render(name, spp):
+        cmd = [modes.get(name, binary), "-i", args.scene, "--split", str(args.split),
+               "--spp", str(spp), "-o", folder / f"{name}.png"]
+        if name not in ("fixed", "reference"):
+            cmd += ["--min-spp", str(args.min_spp), "--threshold", str(args.threshold)]
+        start = time.perf_counter()
+        log = subprocess.check_output(cmd, text=True)
+        elapsed = time.perf_counter() - start
+        mean = re.search(r"([0-9.]+) mean spp", log)
+        print(name, f"{elapsed:.3f}s", mean[1] if mean else spp, "mean spp", flush=True)
+        return elapsed
+
+    names = list(modes)
+    for name in names:
+        render(name, 8)
+    for _ in range(args.runs):
+        for name in names:
+            timings[name].append(render(name, args.spp))
+        names = names[1:] + names[:1]
+    if args.timing_only:
+        for name, times in timings.items():
+            print(name, f"median {statistics.median(times):.3f}s")
+        return
+    render("reference", 4096)
+    ref = rgb(folder / "reference.png")
+    for name, times in timings.items():
+        data = rgb(folder / f"{name}.png")
+        mse = sum((x - y) ** 2 for x, y in zip(data, ref, strict=True)) / len(ref)
+        print(name, f"median {statistics.median(times):.3f}s, RGB RMSE {math.sqrt(mse):.3f}")
+
+
+if __name__ == "__main__":
+    main()

@@ -156,7 +156,7 @@ impl RenderWindow {
     pub fn update(
         &mut self,
         colors: impl Iterator<Item = crate::vec3::Vec3>,
-        samples: u64,
+        samples: impl std::fmt::Display,
     ) -> crate::Result<bool> {
         self.pixels.clear();
         self.pixels

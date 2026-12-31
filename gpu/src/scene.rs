@@ -27,6 +27,7 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Fixture, Vec<Surface>, Vec<
         atlas,
         lights,
         portals,
+        ..
     } = load_full(path, size)?;
     assert!(portals.is_empty());
     assert!(lights.len() <= 1, "use load_full for multiple lights");
@@ -65,6 +66,7 @@ impl std::ops::DerefMut for Fixture {
 }
 
 pub struct Scene {
+    pub adaptive: crate::renderer::adaptive::Policy,
     pub settings: Settings,
     pub objects: Vec<Surface>,
     pub sky: Vec<Vec3>,
@@ -196,6 +198,10 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
     atlas.register_emitters(&objects, &mut lights)?;
     let cam = scene.camera;
     Ok(Scene {
+        adaptive: crate::renderer::adaptive::Policy {
+            min: scene.settings.min_samples_per_pixel(),
+            threshold: scene.settings.variance_threshold(),
+        },
         settings: Settings {
             sampling: crate::renderer::MIS,
             split: 1,

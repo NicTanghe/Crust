@@ -1,4 +1,6 @@
 //! GPU RGB transport over a resolved Crust scene.
+pub(crate) mod adaptive;
+use adaptive::{Policy, Stats};
 mod anisotropic_fit;
 mod bvh;
 mod compensation;
@@ -98,6 +100,82 @@ mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn adaptive_merge(
+        partial: &[Pixel],
+        active: &[u32],
+        base: u32,
+        pixels: u32,
+        branches: u32,
+        width: u32,
+        height: u32,
+        check: u32,
+        threshold: f32,
+        mut output: DisjointSlice<Sum>,
+        mut stats: DisjointSlice<Stats>,
+        mut flags: DisjointSlice<u32>,
+    ) {
+        use cuda_device::warp;
+        let i = thread::index_1d().get() as u32;
+        // Keep the entire last warp participating, including padded lanes.
+        if i / 32 >= pixels.div_ceil(32) {
+            return;
+        }
+        let job = base + i;
+        let index = if i < pixels {
+            adaptive::pixel(job, active, width, height)
+        } else {
+            u32::MAX
+        };
+        let valid = index != u32::MAX;
+        let mut busy = false;
+        let mut residual = 0.;
+        if valid {
+            // SAFETY: active tile IDs are unique. Each valid lane owns a
+            // different image index in both full-resolution buffers.
+            let (sum, state) = unsafe {
+                (
+                    &mut *output.as_mut_ptr().add(index as usize),
+                    &mut *stats.as_mut_ptr().add(index as usize),
+                )
+            };
+            let (mut r, mut g, mut b) = (0., 0., 0.);
+            for plane in 0..=branches {
+                let p = partial[(plane * pixels + i) as usize];
+                sum.add(p);
+                r += p.beauty.x as f64;
+                g += p.beauty.y as f64;
+                b += p.beauty.z as f64;
+            }
+            state.record(r, g, b);
+            if check != 0 {
+                busy = !state.stable(threshold);
+                residual = state.residual();
+            }
+        }
+        if check == 0 {
+            return;
+        }
+        let mask = u32::MAX;
+        let valid_lanes = warp::ballot_sync(mask, valid);
+        let lane = i % 32;
+        for offset in [1u32, 2] {
+            let neighbor = warp::shuffle_xor_f32_sync(mask, residual, offset);
+            if valid && valid_lanes & (1 << (lane ^ offset)) != 0 {
+                busy |= adaptive::spatial_noise(residual, neighbor, threshold);
+            }
+        }
+        let votes = warp::ballot_sync(mask, busy);
+        if i % 32 == 0 {
+            // SAFETY: each 32-aligned chunk writes distinct warp masks.
+            unsafe {
+                *flags.as_mut_ptr().add((job / 32) as usize) = votes;
+            }
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
     pub fn render(
         params: &[Settings],
         materials: &[Material],
@@ -124,6 +202,7 @@ mod kernels {
         base: u32,
         jobs: u32,
         resuming: u32,
+        active: &[u32],
         mut queue: DisjointSlice<Pending>,
         mut partial: DisjointSlice<Pixel>,
         mut output: DisjointSlice<Sum>,
@@ -159,6 +238,15 @@ mod kernels {
                 (ray, Branches::new(start, jobs, n))
             };
             branches.clear();
+            let index = if child || active.is_empty() {
+                base + i
+            } else {
+                adaptive::pixel(base + i, active, s.width, s.height)
+            };
+            if index == u32::MAX {
+                i += workers;
+                continue;
+            }
             let result = if child && resume.depth == 0 {
                 Pixel {
                     beauty: Vec3::ZERO,
@@ -166,7 +254,7 @@ mod kernels {
                 }
             } else {
                 transport::integrate(
-                    base + i,
+                    index,
                     s,
                     materials,
                     material_ids,
@@ -202,6 +290,10 @@ mod kernels {
             unsafe {
                 if child {
                     *partial.as_mut_ptr().add(i as usize) = result;
+                } else if !active.is_empty() {
+                    // Adaptive launches reserve one extra plane after the queue.
+                    let offset = if s.split > 1 { s.split * jobs } else { 0 };
+                    *partial.as_mut_ptr().add((offset + i) as usize) = result;
                 } else {
                     (*output.as_mut_ptr().add((base + i) as usize)).add(result);
                 }
@@ -253,7 +345,33 @@ fn render_scene(
     )
 }
 
+#[cfg(test)]
 fn render_lit(
+    s: Settings,
+    objects: &[Surface],
+    sky: &[Vec3],
+    atlas: &Atlas,
+    areas: &[Light],
+    portals: &[Portal],
+    builder: Builder,
+    live: bool,
+    mut frame: impl FnMut(&[Sum], u64) -> Result<bool>,
+) -> Result<()> {
+    render_configured(
+        s,
+        objects,
+        sky,
+        atlas,
+        areas,
+        portals,
+        builder,
+        live,
+        Policy::default(),
+        |pixels, n, _, _| frame(pixels, n),
+    )
+}
+
+fn render_configured(
     mut s: Settings,
     objects: &[Surface],
     sky: &[Vec3],
@@ -262,7 +380,8 @@ fn render_lit(
     portals: &[Portal],
     builder: Builder,
     live: bool,
-    frame: impl FnMut(&[Sum], u64) -> Result<bool>,
+    policy: Policy,
+    frame: impl FnMut(&[Sum], u64, &[u64], bool) -> Result<bool>,
 ) -> Result<()> {
     if !portals.is_empty() && s.sky_width == 0 {
         return Err("--portal requires a DomeLight".into());
@@ -337,11 +456,23 @@ fn render_lit(
     )?;
     let overflow = atlas.peak.saturating_sub(mtlx::LOCAL);
     // Keep both the continuation queue and MaterialX scratch bounded.
-    let tile = split::tile_size(count, s.split);
+    let adaptive = policy.threshold > 0.;
+    let branches = if s.split > 1 { s.split } else { 0 };
+    let tile = if adaptive {
+        let bytes =
+            size_of::<Pixel>() + branches as usize * (size_of::<Pixel>() + size_of::<Pending>());
+        (adaptive::tile_count(s.width, s.height) * 4)
+            .min((64 * 1024 * 1024 / bytes) as u32 / 32 * 32)
+    } else {
+        split::tile_size(count, s.split)
+    };
+    let mut stats =
+        DeviceBuffer::<Stats>::zeroed(&stream, if adaptive { count as usize } else { 0 })?;
     let capacity = tile * s.split;
     let entries = if s.split > 1 { capacity as usize } else { 0 };
     let mut queue = DeviceBuffer::<Pending>::zeroed(&stream, entries)?;
-    let mut partial = DeviceBuffer::<Pixel>::zeroed(&stream, entries)?;
+    let mut partial =
+        DeviceBuffer::<Pixel>::zeroed(&stream, entries + if adaptive { tile as usize } else { 0 })?;
     if entries > 0 {
         println!(
             "Indirect splitting | {} branches | {} queued rays | {} bytes",
@@ -357,97 +488,179 @@ fn render_lit(
     };
     let mut scratch = DeviceBuffer::<Value>::zeroed(&stream, (overflow * workers) as usize)?;
     let grid = |n: u32| LaunchConfig1D::new(n.div_ceil(BLOCK_SIZE), BLOCK_SIZE, 0);
-    let primary = module.prepare_render(grid(tile.min(workers)))?;
-    let secondary = module.prepare_render(grid(workers))?;
-    let merge = module.prepare_merge_rays(grid(tile))?;
-    progressive(s, &stream, live, frame, |start, end, out| {
-        let mut launch = |start: u64,
-                          end: u64,
-                          base: u32,
-                          jobs: u32,
-                          child: bool,
-                          partial: &mut DeviceBuffer<Pixel>,
-                          out: &mut DeviceBuffer<Sum>|
-         -> Result<()> {
-            module.render(
-                &stream,
-                if child { &secondary } else { &primary },
-                &params,
-                &attributes,
-                &material_ids,
-                &blocks,
-                &nodes,
-                &environment,
-                &aliases,
-                &areas,
-                &light_nodes,
-                &portals,
-                &charts,
-                &terms,
-                &graph,
-                &values,
-                &code,
-                &tiles,
-                &cells,
-                &texels,
-                start,
-                end,
-                &mut scratch,
-                workers,
-                base,
-                jobs,
-                child as u32,
-                &mut queue,
-                partial,
-                out,
-            )?;
-            Ok(())
-        };
-        if s.split == 1 {
-            return launch(start, end, 0, count, false, &mut partial, out);
-        }
-        for sample in start..end {
-            for base in (0..count).step_by(tile as usize) {
-                let pixels = tile.min(count - base);
-                launch(sample, sample + 1, base, pixels, false, &mut partial, out)?;
-                launch(
-                    sample,
-                    sample + 1,
+    progressive(
+        s,
+        &stream,
+        live,
+        policy,
+        frame,
+        |start, end, out, active, flags| {
+            let jobs = if adaptive {
+                active.len() as u32 * 4
+            } else {
+                count
+            };
+            let chunk = jobs.min(tile);
+            let primary = module.prepare_render(grid(chunk.min(workers)))?;
+            let secondary = module.prepare_render(grid((chunk * s.split).min(workers)))?;
+            let merge = module.prepare_merge_rays(grid(chunk))?;
+            let update = module.prepare_adaptive_merge(grid(chunk))?;
+            let mut launch = |start: u64,
+                              end: u64,
+                              base: u32,
+                              jobs: u32,
+                              child: bool,
+                              partial: &mut DeviceBuffer<Pixel>,
+                              out: &mut DeviceBuffer<Sum>|
+             -> Result<()> {
+                module.render(
+                    &stream,
+                    if child { &secondary } else { &primary },
+                    &params,
+                    &attributes,
+                    &material_ids,
+                    &blocks,
+                    &nodes,
+                    &environment,
+                    &aliases,
+                    &areas,
+                    &light_nodes,
+                    &portals,
+                    &charts,
+                    &terms,
+                    &graph,
+                    &values,
+                    &code,
+                    &tiles,
+                    &cells,
+                    &texels,
+                    start,
+                    end,
+                    &mut scratch,
+                    workers,
                     base,
-                    pixels * s.split,
-                    true,
-                    &mut partial,
+                    jobs,
+                    child as u32,
+                    active,
+                    &mut queue,
+                    partial,
                     out,
                 )?;
-                module.merge_rays(&stream, &merge, &partial, base, pixels, s.split, out)?;
+                Ok(())
+            };
+            if !adaptive && s.split == 1 {
+                return launch(start, end, 0, count, false, &mut partial, out);
             }
-        }
-        Ok(())
-    })
+            for sample in start..end {
+                for base in (0..jobs).step_by(tile as usize) {
+                    let pixels = tile.min(jobs - base);
+                    launch(sample, sample + 1, base, pixels, false, &mut partial, out)?;
+                    if branches > 0 {
+                        launch(
+                            sample,
+                            sample + 1,
+                            base,
+                            pixels * s.split,
+                            true,
+                            &mut partial,
+                            out,
+                        )?;
+                    }
+                    if adaptive {
+                        module.adaptive_merge(
+                            &stream,
+                            &update,
+                            &partial,
+                            active,
+                            base,
+                            pixels,
+                            branches,
+                            s.width,
+                            s.height,
+                            (sample + 1 == end && end >= policy.min as u64) as u32,
+                            policy.threshold,
+                            out,
+                            &mut stats,
+                            flags,
+                        )?;
+                    } else {
+                        module.merge_rays(&stream, &merge, &partial, base, pixels, s.split, out)?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn progressive(
     s: Settings,
     stream: &cuda_core::CudaStream,
     live: bool,
-    mut frame: impl FnMut(&[Sum], u64) -> Result<bool>,
-    mut launch: impl FnMut(u64, u64, &mut DeviceBuffer<Sum>) -> Result<()>,
+    policy: Policy,
+    mut frame: impl FnMut(&[Sum], u64, &[u64], bool) -> Result<bool>,
+    mut launch: impl FnMut(
+        u64,
+        u64,
+        &mut DeviceBuffer<Sum>,
+        &DeviceBuffer<u32>,
+        &mut DeviceBuffer<u32>,
+    ) -> Result<()>,
 ) -> Result<()> {
     let count = s.width * s.height;
     let mut out = DeviceBuffer::<Sum>::zeroed(stream, count as usize)?;
     let mut host = vec![Sum::default(); count as usize];
+    let adaptive = policy.threshold > 0.;
+    let tiles = if adaptive {
+        adaptive::tile_count(s.width, s.height)
+    } else {
+        0
+    };
+    let mut ids: Vec<_> = (0..tiles).collect();
+    let mut counts = vec![0u64; ids.len()];
+    let mut passed_at = vec![0u64; ids.len()];
+    let mut active = DeviceBuffer::from_host(stream, &ids)?;
+    let mut flags = DeviceBuffer::<u32>::zeroed(stream, ids.len().div_ceil(8))?;
     let mut start = 0u64;
     let target = u64::from(s.samples);
+    let floor = u64::from(policy.min);
     loop {
         let mut end = start + 8;
         if start < target {
             end = end.min(target);
         }
-        launch(start, end, &mut out)?;
+        if adaptive && start < floor {
+            end = end.min(floor);
+        }
+        launch(start, end, &mut out, &active, &mut flags)?;
         start = end;
-        if live || end == target {
+        for &id in &ids {
+            counts[id as usize] = end;
+        }
+        if adaptive && end >= floor {
+            let votes = flags.to_host_vec(stream)?;
+            let mut slot = 0;
+            ids.retain(|&id| {
+                let busy = votes[slot / 8] & (15 << (4 * (slot % 8))) != 0;
+                slot += 1;
+                let first = &mut passed_at[id as usize];
+                if busy {
+                    *first = 0;
+                } else if *first == 0 {
+                    *first = end;
+                }
+                // A short batch at a PNG boundary cannot confirm a tile early.
+                *first == 0 || end - *first < 8
+            });
+            if !ids.is_empty() && ids.len() != active.len() && (live || end < target) {
+                active = DeviceBuffer::from_host(stream, &ids)?;
+                flags = DeviceBuffer::zeroed(stream, ids.len().div_ceil(8))?;
+            }
+        }
+        let done = adaptive && ids.is_empty();
+        if live || end == target || done {
             out.copy_to_host(stream, &mut host)?;
-            if !frame(&host, end)? || !live {
+            if !frame(&host, end, &counts, done)? || !live || done {
                 break;
             }
         }
@@ -460,6 +673,7 @@ pub fn run(
     preview: bool,
     output: Option<&str>,
     spp: Option<u32>,
+    options: adaptive::Options,
     builder: Builder,
     bounded: bool,
     sampling: u32,
@@ -470,12 +684,20 @@ pub fn run(
 ) -> Result<()> {
     let crate::scene::Scene {
         settings: mut s,
+        adaptive: defaults,
         objects: geometry,
         sky,
         atlas,
         lights: areas,
         portals: mut windows,
     } = super::scene::load_full(path, bake_size)?;
+    let policy = options.resolve(defaults)?;
+    if policy.threshold > 0. {
+        println!(
+            "Adaptive | minimum {} spp | relative error {} | 2x2 tiles",
+            policy.min, policy.threshold
+        );
+    }
     windows.extend_from_slice(portals);
     s.sampling = sampling;
     s.split = split;
@@ -523,7 +745,7 @@ pub fn run(
     } else {
         None
     };
-    render_lit(
+    render_configured(
         s,
         &geometry,
         &sky,
@@ -532,7 +754,28 @@ pub fn run(
         &windows,
         builder,
         preview,
-        |pixels, samples| {
+        policy,
+        |pixels, samples, counts, done| {
+            let divisor = |i: usize| {
+                if counts.is_empty() {
+                    samples
+                } else {
+                    counts[adaptive::tile_id(i as u32, s.width)]
+                }
+            };
+            let label = if let Some(min) = counts.iter().min() {
+                if done || samples == s.samples as u64 {
+                    let total: u64 = (0..pixels.len()).map(divisor).sum();
+                    println!(
+                        "Adaptive | {min}–{samples} spp | {:.2} mean spp | {}",
+                        total as f64 / pixels.len() as f64,
+                        if done { "converged" } else { "snapshot" }
+                    );
+                }
+                format!("{min}–{samples}{}", if done { " (converged)" } else { "" })
+            } else {
+                samples.to_string()
+            };
             let exposure = if (1..=3).contains(&aov) {
                 1.
             } else {
@@ -541,16 +784,21 @@ pub fn run(
             let colors = |direct| {
                 pixels
                     .iter()
-                    .map(move |p| p.average(samples, direct) * exposure)
+                    .enumerate()
+                    .map(move |(i, p)| p.average(divisor(i), direct) * exposure)
             };
-            if samples == u64::from(s.samples) {
+            if samples == u64::from(s.samples) || (done && samples < u64::from(s.samples)) {
                 if let Some(path) = output {
                     crate::preview::save_png(colors(false), s.width, s.height, path, aov)?;
                 }
             }
             if let Some(view) = &mut window {
-                let direct = view.direct;
-                view.update(colors(direct), samples)
+                loop {
+                    let open = view.update(colors(view.direct), &label)?;
+                    if !done || !open {
+                        return Ok(open);
+                    }
+                }
             } else {
                 Ok(false)
             }

@@ -16,6 +16,7 @@ mode selection until the RGB renderer is working.
 | Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
 | EON rough diffuse and CLTC sampling | Implemented |
 | Direct lighting MIS | Power heuristic for area lights, lat-long HDRIs, portals and BSDF samples |
+| [Adaptive sampling](https://github.com/NicTanghe/Crust/issues/2) | GPU Welford variance and warp votes with CPU tile compaction |
 | [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Optional early diffuse split with rotated samples and a bounded CUDA queue. |
 | [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and USD DomeLight portal relationships. |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
@@ -67,12 +68,12 @@ The GPU traverses the same bounding volume hierarchy for camera, bounce and
 shadow rays. Shadow rays stop at the first blocker before the sampled light.
 The standard Cornell scene uses a lat-long EXR dome. The renderer importance
 samples its bright regions and evaluates the sky on escaping rays.
-The renderer does not implement CPU path guiding, adaptive sampling, motion
+The renderer does not implement CPU path guiding, motion
 blur, volumes or arbitrary shader graphs. It uses a fixed
 ray offset suited to unit-scale geometry. For lighting passes, PNG and preview share Reinhard
 tone mapping and sRGB encoding.
 
-With `--preview`, the window updates every eight samples and continues until
+With fixed sampling and `--preview`, the window updates every eight samples and continues until
 you press **Esc** or close it. The title shows the accumulated samples per pixel.
 With `--output` it saves one RGB PNG at the requested sample count and
 continues refining the preview. Closing early skips the snapshot. Without
@@ -381,6 +382,60 @@ branch probabilities and the transmission Jacobian.
 paths for indirect illumination. `bsdf` skips explicit light samples.
 Camera rays, delta events and directions with zero competing light density keep full weight.
 The direct AOV includes both weighted contributions at the first bounce.
+
+## Adaptive sampling
+
+```bash
+cargo oxide run -- -i ../samples/rectlight.usda --adaptive --spp 64 -o rectlight.png
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --min-spp 32 --threshold 0.05 --split 4 --preview
+```
+
+Fixed sampling remains the default. `--adaptive` reads `crust:minSamplesPerPixel`
+and `crust:varianceThreshold` from USD. Either CLI override enables adaptive
+sampling. Use a minimum of at least two samples. A threshold of zero disables
+early stopping. The headless sample cap takes precedence over the minimum.
+
+Each warp votes on eight independent 2×2 tiles. The GPU tracks both
+luminance and RGB variation using [Welford’s algorithm](src/renderer/adaptive.rs).
+The RGB check compares the combined channel standard error with the length
+of the mean RGB vector. One camera sample includes all its split branches.
+
+At the minimum and after each subsequent batch of up to eight samples,
+each valid pixel must meet both error targets. An additional spatial check
+compares odd versus even sample means between horizontal and vertical
+neighbours inside the tile. This helps detect grain without treating a
+stable colour edge as noise. A failed check resets the tile. Retirement
+requires passing again at least eight samples after the first success.
+
+The preview and PNG use the actual sample count for each tile. A live
+preview can continue past the PNG snapshot. If all tiles converge first,
+the renderer saves the snapshot early and keeps the window open without
+tracing more rays. Toggling direct lighting in a beauty preview keeps the
+beauty sampling decisions.
+
+Rare bright paths can still go unseen. Raise the minimum for those scenes.
+A 0.05 threshold targets 5% relative standard error and can leave visible
+grain. Adaptive mode adds 56 bytes of GPU statistics per pixel, a bounded
+sample buffer and extra launches. On uniformly noisy scenes or with a
+strict threshold, fixed sampling can be faster.
+
+### Timing adaptive sampling
+
+Run from `gpu/` with a current release executable and FFmpeg on PATH.
+The following makes a smaller copy of the Cornell scene for a quick test.
+
+```bash
+sed 's/(512, 512)/(128, 128)/' ../samples/cornellbox_guided.usda > target/grain-check.usda
+python3 tools/bench_adaptive.py target/grain-check.usda --spp 512 --split 4
+python3 tools/bench_adaptive.py ../samples/cornellbox_guided.usda --spp 64 --min-spp 8 --threshold 0.01 --split 4 --timing-only
+```
+
+Optionally add `--previous path/to/older-binary` to include another adaptive
+implementation. The script warms each mode, rotates the order across three
+runs and reports median elapsed time including startup and PNG output.
+RGB root mean square error uses 8-bit display values against a fixed
+4096-sample render. The reference shares the initial random samples and
+still contains noise, so this is a comparison metric, not ground truth.
 
 ## Indirect ray splitting
 
