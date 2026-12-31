@@ -11,7 +11,10 @@ use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread}
 use cuda_host::cuda_module;
 
 mod fresnel;
+mod lights;
 mod material;
+pub(crate) use lights::{Light, Portal};
+use lights::{LightNode, Lights};
 pub(crate) mod mtlx;
 pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
@@ -76,6 +79,9 @@ mod kernels {
         blocks: &[Block],
         nodes: &[Node],
         sky: &[Vec3],
+        areas: &[Light],
+        light_nodes: &[LightNode],
+        portals: &[Portal],
         charts: &[Chart],
         graph: &[GraphNode],
         values: &[Param],
@@ -123,6 +129,11 @@ mod kernels {
                 },
                 &World { nodes, blocks },
                 sky,
+                Lights {
+                    areas,
+                    nodes: light_nodes,
+                    portals,
+                },
                 start,
                 end,
                 pixel,
@@ -136,7 +147,7 @@ mod kernels {
 // across frames, and only displayed frames or the requested PNG are read back.
 #[cfg(test)]
 fn render_frames(
-    s: Settings,
+    s: crate::scene::Fixture,
     objects: &[Surface],
     sky: &[Vec3],
     builder: Builder,
@@ -146,8 +157,9 @@ fn render_frames(
     render_scene(s, objects, sky, &Atlas::default(), builder, live, frame)
 }
 
+#[cfg(test)]
 fn render_scene(
-    s: Settings,
+    s: crate::scene::Fixture,
     objects: &[Surface],
     sky: &[Vec3],
     atlas: &Atlas,
@@ -155,6 +167,45 @@ fn render_scene(
     live: bool,
     frame: impl FnMut(&[Sum], u64) -> Result<bool>,
 ) -> Result<()> {
+    let areas = if s.source.radius < 0. {
+        &[][..]
+    } else {
+        std::slice::from_ref(&s.source)
+    };
+    render_lit(
+        s.settings,
+        objects,
+        sky,
+        atlas,
+        areas,
+        &[],
+        builder,
+        live,
+        frame,
+    )
+}
+
+fn render_lit(
+    s: Settings,
+    objects: &[Surface],
+    sky: &[Vec3],
+    atlas: &Atlas,
+    areas: &[Light],
+    portals: &[Portal],
+    builder: Builder,
+    live: bool,
+    frame: impl FnMut(&[Sum], u64) -> Result<bool>,
+) -> Result<()> {
+    if !portals.is_empty() && s.sky_width == 0 {
+        return Err("--portal requires a DomeLight".into());
+    }
+    let light_nodes = lights::build(areas);
+    println!(
+        "Lighting | {} area lights | {} tree nodes | {} portals",
+        areas.len(),
+        light_nodes.len(),
+        portals.len()
+    );
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
     let params = DeviceBuffer::from_host(&stream, &[s])?;
@@ -164,6 +215,9 @@ fn render_scene(
     let cells = DeviceBuffer::from_host(&stream, &atlas.cells)?;
     let code = DeviceBuffer::from_host(&stream, &atlas.code)?;
 
+    let areas = DeviceBuffer::from_host(&stream, areas)?;
+    let light_nodes = DeviceBuffer::from_host(&stream, &light_nodes)?;
+    let portals = DeviceBuffer::from_host(&stream, portals)?;
     let environment = DeviceBuffer::from_host(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
@@ -222,6 +276,9 @@ fn render_scene(
             &blocks,
             &nodes,
             &environment,
+            &areas,
+            &light_nodes,
+            &portals,
             &charts,
             &graph,
             &values,
@@ -278,8 +335,15 @@ pub fn run(
     sampling: u32,
     aov: u32,
     bake_size: u32,
+    portals: &[Portal],
 ) -> Result<()> {
-    let (mut s, geometry, sky, atlas) = super::scene::load_scene(path, bake_size)?;
+    let crate::scene::Scene {
+        settings: mut s,
+        objects: geometry,
+        sky,
+        atlas,
+        lights: areas,
+    } = super::scene::load_full(path, bake_size)?;
     s.sampling = sampling;
     s.aov = aov;
     if !atlas.charts.is_empty() {
@@ -325,11 +389,13 @@ pub fn run(
     } else {
         None
     };
-    render_scene(
+    render_lit(
         s,
         &geometry,
         &sky,
         &atlas,
+        &areas,
+        portals,
         builder,
         preview,
         |pixels, samples| {
@@ -362,7 +428,7 @@ pub fn run(
 mod tests {
     use super::*;
 
-    fn render(s: Settings, objects: &[Surface]) -> Result<Vec<Pixel>> {
+    fn render(s: crate::scene::Fixture, objects: &[Surface]) -> Result<Vec<Pixel>> {
         let mut pixels = Vec::new();
         render_frames(
             s,
@@ -402,10 +468,10 @@ mod tests {
         s.sky_width = 0;
         s.sky_height = 0;
         let white = Vec3::new(1., 1., 1.);
-        s.emission = white;
-        s.edge_u = Vec3::X * 0.8;
-        s.edge_v = -Vec3::Y * 0.8;
-        s.light_normal = -Vec3::Z;
+        s.source.emission = white;
+        s.source.edge_u = Vec3::X * 0.8;
+        s.source.edge_v = -Vec3::Y * 0.8;
+        s.source.light_normal = -Vec3::Z;
         for (kind, r, radius, bounded) in [
             (material::MATTE, 0., 0.4, 1),
             (material::MATTE, 1., 0., 1),
@@ -414,12 +480,12 @@ mod tests {
             (material::GLASS, 0.6, 0., 1),
         ] {
             s.bounded = bounded;
-            s.radius = radius;
-            s.light = if radius > 0. {
+            s.source.radius = radius;
+            s.source.light = if radius > 0. {
                 Vec3::new(0.6, 0., -1.2 + EPS)
             } else if kind == material::GLASS {
-                s.light_normal = Vec3::Z;
-                s.edge_v = Vec3::Y * 0.8;
+                s.source.light_normal = Vec3::Z;
+                s.source.edge_v = Vec3::Y * 0.8;
                 Vec3::new(-0.4, -0.4, -3.)
             } else {
                 Vec3::new(0.2, 0.4, -1.2)
@@ -497,7 +563,7 @@ mod tests {
             crate::scene::load(std::path::Path::new("../samples/rectlight.usda"))?;
         assert_eq!((s.width, s.height), (64, 64));
         assert_eq!(surfaces.len(), 3);
-        assert!(s.edge_u.cross(s.edge_v).length() > 0.);
+        assert!(s.source.edge_u.cross(s.source.edge_v).length() > 0.);
         let image = render(s, &surfaces)?;
         assert!(image.iter().any(|p| p.direct.length_squared() > 0.));
         Ok(())
@@ -605,7 +671,7 @@ mod reflection_tests {
         s.vertical = Vec3::ZERO;
         s.near = 0.01;
         s.far = 20.;
-        s.emission = Vec3::new(4., 2., 1.);
+        s.source.emission = Vec3::new(4., 2., 1.);
         let material = Material {
             color: Vec3::new(0.25, 0.5, 0.75),
             ior: 0.,
@@ -632,21 +698,21 @@ mod reflection_tests {
                 s.sky_height = 0;
                 match light {
                     0 => {
-                        s.light = Vec3::new(0., 0., 2.);
-                        s.radius = 0.5;
+                        s.source.light = Vec3::new(0., 0., 2.);
+                        s.source.radius = 0.5;
                     }
                     1 => {
-                        s.light = Vec3::new(-1., -1., 2.);
-                        s.edge_u = Vec3::X * 2.;
-                        s.edge_v = Vec3::Y * 2.;
-                        s.light_normal = -Vec3::Z;
-                        s.radius = 0.;
+                        s.source.light = Vec3::new(-1., -1., 2.);
+                        s.source.edge_u = Vec3::X * 2.;
+                        s.source.edge_v = Vec3::Y * 2.;
+                        s.source.light_normal = -Vec3::Z;
+                        s.source.radius = 0.;
                     }
                     _ => {
                         s.sky_width = 1;
                         s.sky_height = 1;
-                        s.radius = -1.;
-                        s.sky_emission = s.emission;
+                        s.source.radius = -1.;
+                        s.sky_emission = s.source.emission;
                     }
                 }
                 render_frames(
@@ -705,11 +771,11 @@ mod reflection_tests {
         s.vertical = Vec3::ZERO;
         s.near = 0.01;
         s.far = 20.;
-        s.emission = white;
+        s.source.emission = white;
         s.sky_width = 1;
         s.sky_height = 1;
-        s.radius = -1.;
-        s.sky_emission = s.emission;
+        s.source.radius = -1.;
+        s.sky_emission = s.source.emission;
         for bounded in [0, 1] {
             s.bounded = bounded;
             render_frames(s, &[plane], &[white], Builder::Msah, false, |sums, n| {
@@ -778,18 +844,18 @@ mod reflection_tests {
         s.vertical = Vec3::ZERO;
         s.near = 0.01;
         s.far = 20.;
-        s.emission = Vec3::new(1., 1., 1.);
+        s.source.emission = Vec3::new(1., 1., 1.);
         s.sky_width = 1;
         s.sky_height = 1;
-        s.radius = -1.;
-        s.sky_emission = s.emission;
+        s.source.radius = -1.;
+        s.sky_emission = s.source.emission;
         for (cosine, expected) in [(1_f32, 0.04), (0.5, 0.08918671), (0.2, 0.338894)] {
             s.forward = Vec3::new((1. - cosine * cosine).sqrt(), 0., -cosine);
             s.lower_left = s.forward;
             render_frames(
                 s,
                 &[plane],
-                &[s.emission],
+                &[s.source.emission],
                 Builder::Msah,
                 false,
                 |sums, n| {
@@ -842,11 +908,11 @@ mod reflection_tests {
         s.vertical = Vec3::ZERO;
         s.near = 0.01;
         s.far = 100.;
-        s.emission = Vec3::new(1., 1., 1.);
+        s.source.emission = Vec3::new(1., 1., 1.);
         s.sky_width = 1;
         s.sky_height = 1;
-        s.radius = -1.;
-        s.sky_emission = s.emission;
+        s.source.radius = -1.;
+        s.sky_emission = s.source.emission;
         // Reference values from crust-core material/brdf.rs fresnel_f82_tint,
         // with F0=(0.9,0.55,0.25), tint=(0.94,0.82,0.68).
         for (c, expected) in [
@@ -861,7 +927,7 @@ mod reflection_tests {
             render_frames(
                 s,
                 &[plane],
-                &[s.emission],
+                &[s.source.emission],
                 Builder::Msah,
                 false,
                 |sums, n| {

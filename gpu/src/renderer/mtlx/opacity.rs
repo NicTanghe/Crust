@@ -108,12 +108,12 @@ impl Maps<'_> {
 mod tests {
     use super::*;
     use crate::{
-        renderer::{Builder, Settings, Surface, render_scene},
+        renderer::{Builder, Surface, render_scene},
         scene,
     };
     use std::path::Path;
 
-    fn render(s: Settings, objects: &[Surface], maps: &Atlas) -> Result<Vec<Vec3>> {
+    fn render(s: crate::scene::Fixture, objects: &[Surface], maps: &Atlas) -> Result<Vec<Vec3>> {
         let mut pixels = Vec::new();
         render_scene(s, objects, &[], maps, Builder::Msah, false, |sums, n| {
             pixels = sums.iter().map(|p| p.average(n, false)).collect();
@@ -128,7 +128,7 @@ mod tests {
             scene::load_scene(Path::new("../samples/materialx_cutout.usda"), 64)?;
         assert_eq!(s.cutouts, 1);
         s.sky_width = 0;
-        s.radius = -1.;
+        s.source.radius = -1.;
         s.aov = 1;
         s.width = 160;
         s.height = 80;
@@ -190,9 +190,9 @@ mod tests {
         s.height = 64;
         s.samples = 4;
         s.aov = 6;
-        s.light = Vec3::new(2., 0., 2.);
-        s.radius = 0.1;
-        ghost.a = s.light * 0.5;
+        s.source.light = Vec3::new(2., 0., 2.);
+        s.source.radius = 0.1;
+        ghost.a = s.source.light * 0.5;
         ghost.radius = 0.4;
         let mean = |surfaces: &[Surface], maps: &Atlas| -> Result<f32> {
             let pixels = render(s, surfaces, maps)?;
@@ -260,7 +260,7 @@ mod tests {
         s.cutouts = 1;
         s.aov = 2;
         s.samples = 1;
-        s.radius = -1.;
+        s.source.radius = -1.;
         s.sky_width = 0;
         let pixels = render(s, &objects, &maps)?;
         let distant = &pixels[106 * 640..115 * 640];
@@ -311,7 +311,7 @@ mod tests {
         s.aov = 2;
         s.samples = 1;
         s.sky_width = 0;
-        s.radius = -1.;
+        s.source.radius = -1.;
         let image = render(s, &objects, &maps)?;
         for y in [60, 180, 300] {
             assert_eq!(image[y * 640 + 130], Vec3::ZERO);
@@ -333,7 +333,7 @@ mod tests {
             "no opaque cells"
         );
         s.sky_width = 0;
-        s.radius = -1.;
+        s.source.radius = -1.;
         s.aov = 1;
         s.width = 320;
         s.height = 160;

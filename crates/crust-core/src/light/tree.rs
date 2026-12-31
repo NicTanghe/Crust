@@ -362,6 +362,14 @@ impl LightTree {
         self.nodes.len()
     }
 
+    /// Depth-first nodes for backends that upload the tree. A leaf stores
+    /// its light index. Interior children are the next node and the given index.
+    pub fn preorder(&self) -> impl Iterator<Item = (LightBounds, bool, u32)> + '_ {
+        self.nodes
+            .iter()
+            .map(|n| (n.bounds, n.leaf, n.second_or_light))
+    }
+
     /// The tree's depth: the longest root-to-leaf path, in edges.
     pub fn depth(&self) -> usize {
         fn walk(nodes: &[Node], at: usize) -> usize {

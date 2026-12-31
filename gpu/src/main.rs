@@ -9,6 +9,7 @@ use crust_gpu::{BLOCK_SIZE, Result, Rgba, preview, ray, vec3};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
+    let mut portals = Vec::new();
     let mut preview = false;
     let mut intervals = false;
     let mut input = None;
@@ -21,6 +22,11 @@ fn main() -> Result<()> {
     let mut builder = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--portal" => portals.push(
+                args.next()
+                    .ok_or("missing portal coordinates")?
+                    .parse::<renderer::Portal>()?,
+            ),
             "--intervals" => intervals = true,
             "-i" | "--input" => input = Some(args.next().ok_or("missing USD path")?),
             "--spp" => spp = Some(args.next().ok_or("missing sample count")?.parse::<u32>()?),
@@ -74,7 +80,7 @@ fn main() -> Result<()> {
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -93,7 +99,9 @@ fn main() -> Result<()> {
             sampling.unwrap_or(renderer::MIS),
             aov.unwrap_or(0),
             bake.unwrap_or(128),
+            &portals,
         ),
+        _ if !portals.is_empty() => Err("--portal requires -i".into()),
         _ if aov.is_some() || bake.is_some() => Err("--aov and --bake-size require -i".into()),
         _ if sampling.is_some() => Err("--sampling requires -i".into()),
         _ if bounded.is_some() => Err("--vndf requires -i".into()),

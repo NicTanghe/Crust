@@ -4,7 +4,7 @@ const LEAF: u32 = 1 << 31;
 const STACK: usize = 64;
 
 #[inline]
-fn inverse(d: f32) -> f32 {
+pub(in crate::renderer) fn inverse(d: f32) -> f32 {
     // Zero denotes a parallel slab. Avoid 0 * infinity on its boundary.
     if d == 0. {
         0.
@@ -14,7 +14,7 @@ fn inverse(d: f32) -> f32 {
 }
 
 #[inline]
-fn slab(p: f32, inv: f32, lo: f32, hi: f32, near: &mut f32, far: &mut f32) {
+pub(in crate::renderer) fn slab(p: f32, inv: f32, lo: f32, hi: f32, near: &mut f32, far: &mut f32) {
     if inv == 0. {
         if p < lo || p > hi {
             *near = f32::INFINITY;

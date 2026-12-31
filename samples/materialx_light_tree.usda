@@ -1,0 +1,34 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    subLayers = [@materialx_anisotropic.usda@]
+    doc = "Three MaterialX surfaces under a warm panel, a cool rim light and a ceiling sphere."
+)
+
+over "World"
+{
+    over "CeilingLight"
+    {
+        color3f inputs:color = (7, 7, 7)
+    }
+
+    def RectLight "WarmPanel"
+    {
+        float inputs:width = 1.2
+        float inputs:height = 0.7
+        color3f inputs:color = (14, 8, 4)
+        float inputs:intensity = 1
+        double3 xformOp:translate = (-0.95, 1.95, 1.35)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def SphereLight "CoolRim"
+    {
+        float inputs:radius = 0.23
+        color3f inputs:color = (5, 14, 36)
+        float inputs:intensity = 1
+        double3 xformOp:translate = (1.25, 1.75, -1.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

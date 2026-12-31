@@ -20,7 +20,7 @@ pub struct SceneSnapshot {
     pub camera: Pinhole,
     pub settings: RenderSettings,
     pub surfaces: Vec<Surface>,
-    pub light: Emitter,
+    pub area_lights: Vec<Emitter>,
     pub background: Option<Emitter>,
 }
 
@@ -244,7 +244,7 @@ pub(super) fn capture(
             .ok_or_else(|| format!("{path}: unsupported clipping planes"))?,
     };
     let mut background = None;
-    let mut area_light = None;
+    let mut area_lights = Vec::new();
     for light in lights.lights() {
         match light {
             LightKind::Dome(dome) if background.is_none() => {
@@ -256,41 +256,34 @@ pub(super) fn capture(
                     },
                 })
             }
-            LightKind::Area(area) if area_light.is_none() => area_light = Some(area),
-            _ => {
-                return Err(
-                    "Expected at most one DomeLight and one SphereLight or RectLight".into(),
-                );
+            LightKind::Area(area) => {
+                if area.emitter().shaping().is_some() {
+                    return Err("Shaped lights are unsupported".into());
+                }
+                let shape = match area.shape() {
+                    AreaShape::Sphere(s) => EmitterShape::Sphere {
+                        center: s.center.to_array(),
+                        radius: s.radius,
+                    },
+                    AreaShape::Rect(r) => EmitterShape::Rect {
+                        origin: r.origin.to_array(),
+                        u: r.edge_u.to_array(),
+                        v: r.edge_v.to_array(),
+                        normal: r.normal.to_array(),
+                    },
+                    _ => return Err("Expected a round SphereLight or a RectLight".into()),
+                };
+                area_lights.push(Emitter {
+                    radiance: area.emitter().color().to_array(),
+                    shape,
+                });
             }
+            _ => return Err("Expected SphereLights, RectLights and at most one DomeLight".into()),
         }
     }
-    let light = match area_light {
-        Some(area) => {
-            if area.emitter().shaping().is_some() {
-                return Err("Shaped lights are unsupported".into());
-            }
-            let shape = match area.shape() {
-                AreaShape::Sphere(s) => EmitterShape::Sphere {
-                    center: s.center.to_array(),
-                    radius: s.radius,
-                },
-                AreaShape::Rect(r) => EmitterShape::Rect {
-                    origin: r.origin.to_array(),
-                    u: r.edge_u.to_array(),
-                    v: r.edge_v.to_array(),
-                    normal: r.normal.to_array(),
-                },
-                _ => return Err("Expected a round SphereLight or a RectLight".into()),
-            };
-            Emitter {
-                radiance: area.emitter().color().to_array(),
-                shape,
-            }
-        }
-        None => background
-            .take()
-            .ok_or("A dome or area light is required")?,
-    };
+    if area_lights.is_empty() && background.is_none() {
+        return Err("A dome or area light is required".into());
+    }
     let mut surfaces = Vec::new();
     for (id, geom) in world.receivers() {
         let mask = world.mask(id);
@@ -401,7 +394,7 @@ pub(super) fn capture(
         camera,
         settings: *settings,
         surfaces,
-        light,
+        area_lights,
         background,
     })
 }

@@ -15,9 +15,9 @@ mode selection until the RGB renderer is working.
 | F82 metal and exact dielectric Fresnel | Implemented |
 | Smooth and rough refraction, including total internal reflection | Implemented for closed surfaces in air |
 | EON rough diffuse and CLTC sampling | Implemented |
-| Direct lighting MIS | Power heuristic for one sphere or rectangle and BSDF samples |
+| Direct lighting MIS | Power heuristic for area lights, dome portals and BSDF samples |
 | [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Planned. Decorrelate early splits and merge deeper paths into a flat queue. |
-| [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | Planned. Start with a flat light list and selection probabilities, then add iterative tree sampling. |
+| [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and optional rectangular dome portals. |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
 | Multiple scattering inside rough glass | Planned |
 | Material system | MaterialX subset, constant OpenPBR and preview materials |
@@ -60,12 +60,12 @@ the scene before the top-level CPU BVH build. The [GPU adapter](src/scene.rs)
 packs that data into flat buffers. No sample-specific prim names are required.
 
 The initial subset covers static, non-instanced triangle meshes with flat
-normals, analytic spheres, matte, isotropic metal, clearcoat and dielectric materials, one round SphereLight or RectLight
+normals, analytic spheres, matte, isotropic metal, clearcoat and dielectric materials, multiple round SphereLights and RectLights
 with an optional DomeLight, or a dome alone, a perspective pinhole camera and linear Rec.709.
 The GPU traverses the same bounding volume hierarchy for camera, bounce and
 shadow rays. Shadow rays stop at the first blocker before the sampled light.
-The standard Cornell scene uses a lat-long EXR dome. The renderer samples
-the sky when a camera ray or scattered ray escapes the room.
+The standard Cornell scene uses a lat-long EXR dome. The renderer evaluates
+the sky on escaping rays and can also sample it through explicit portals.
 It does not importance sample bright spots in environment maps.
 The renderer does not implement CPU path guiding, adaptive sampling, motion
 blur, volumes or arbitrary shader graphs. It uses a fixed
@@ -259,6 +259,43 @@ After BVH construction, identical material records share a GPU table entry.
 A 32-bit index per primitive preserves the BVH's hit order. MaterialX also stores per-primitive UV data, closure nodes, instructions, image tiles and parameters.
 Scenes with all unique materials pay for the extra index without saving space.
 
+## Multiple lights and dome portals
+
+The [three-light example](../samples/materialx_light_tree.usda) adds a warm
+panel and a cool sphere to the ceiling light in the anisotropic scene.
+
+```sh
+cargo oxide run -- -i ../samples/materialx_light_tree.usda --preview
+```
+
+The [static scene snapshot](../crates/crust-core/src/scene/snapshot.rs) stores
+finite lights in `area_lights` and the optional dome in `background`.
+With two or more area lights, the GPU adapter uses the existing
+[CPU light tree builder](../crates/crust-core/src/light/tree.rs) and uploads
+a flat array of bounds, flux, orientation cones and child indices. The
+[GPU walk](src/renderer/lights.rs) selects one light per receiving side.
+When a BSDF ray hits a light, its leaf index identifies each branch to
+replay from the original receiver. Both paths use the same product of
+branch probabilities. Subtree end indices let visibility rays skip missed
+bounds without a stack. Other emitters can block the selected source.
+
+A portal is a sampling hint for a dome seen through an opening. For the
+open front of the Cornell box, run the following command.
+
+```sh
+cargo oxide run -- -i ../samples/cornellbox.usda --portal -2,0,2,4,0,0,0,4,0 --preview
+```
+
+Each `--portal` takes nine comma-separated world-space values, a corner
+followed by two edge vectors. Repeat the flag for more windows. These
+rectangles are two-sided and invisible. They add no emission and cannot
+cut through geometry. Shadow rays must reach the sky beyond the window.
+The GPU chooses one portal uniformly and sums the mixture density over
+all portals intersected by that direction, including overlapping ones.
+This linear scan suits a small number of windows. Portal hints currently
+come from the command line. USD portal relationships and HDRI luminance
+sampling are outside this implementation.
+
 ## Direct lighting and multiple importance sampling
 
 Compare the same MaterialX scene at equal sample counts. Add `--preview`
@@ -271,17 +308,17 @@ cargo oxide run -- -i ../samples/materialx_anisotropic.usda --sampling bsdf  --s
 ```
 
 [Transport](src/renderer/transport.rs) defaults to `mis`. After selecting a
-material lobe, the GPU samples the area light and continues the BSDF path.
+material lobe, the GPU selects and samples an area light when available and continues the BSDF path.
 Both use the same conditional lobe and compare densities per steradian.
 Each technique gets weight `p² / (p² + q²)` when the two can reach the same
-emitter. The light density includes the selection probability, currently one.
+emitter. The light density includes the probability of choosing that emitter.
 Rectangles use area converted to solid angle and spheres use a uniform cone.
 EON uses the full CLTC and uniform mixture. Rough glass includes Fresnel
 branch probabilities and the transmission Jacobian.
 
 `light` uses explicit samples for direct area lighting while continuing BSDF
 paths for indirect illumination. `bsdf` skips explicit light samples.
-Camera rays, delta events and dome hits keep full weight in all modes.
+Camera rays, delta events and dome hits outside the portals keep full weight.
 The direct AOV includes both weighted contributions at the first bounce.
 
 ## Mirror reflections

@@ -1,6 +1,6 @@
 //! RGB light transport for CUDA Oxide.
 use super::{
-    Material, World,
+    Light, Lights, Material, World,
     material::Scatter,
     mtlx::{GRAPH, Maps},
 };
@@ -24,15 +24,9 @@ pub(crate) struct Settings {
     pub forward: Vec3,
     pub near: f32,
     pub far: f32,
-    pub light: Vec3,
-    pub radius: f32,
-    pub emission: Vec3,
     pub width: u32,
     pub height: u32,
     pub exposure: f32,
-    pub edge_u: Vec3,
-    pub edge_v: Vec3,
-    pub light_normal: Vec3,
     pub samples: u32,
     pub depth: u32,
 }
@@ -170,9 +164,9 @@ fn sphere_span(r: f32, d2: f32) -> f32 {
 }
 
 /// Joint light density per steradian, shared by NEE and emitter hits.
-/// A future tree must supply the same selection PMF in both directions.
+/// Include the selection PMF from the same receiver on both paths.
 #[inline]
-fn light_pdf(s: Settings, p: Vec3, wi: Vec3, d: f32, selection: f32) -> f32 {
+fn light_pdf(s: Light, p: Vec3, wi: Vec3, d: f32, selection: f32) -> f32 {
     if s.radius > 0. {
         let d2 = (s.light - p).length_squared();
         if d2 <= s.radius * s.radius {
@@ -267,48 +261,91 @@ fn illumination(
     side: Vec3,
     lobe: Lobe,
     weight: Vec3,
-    s: Settings,
+    settings: Settings,
+    lights: Lights,
+    sky: &[Vec3],
     visibility: Visibility<'_>,
     seed: &mut u32,
 ) -> Vec3 {
+    let mut total = Vec3::ZERO;
+    if !lights.portals.is_empty() {
+        let index =
+            ((random(seed) * lights.portals.len() as f32) as usize).min(lights.portals.len() - 1);
+        let portal = lights.portals[index];
+        let delta = portal.p + portal.u * random(seed) + portal.v * random(seed) - p;
+        if delta.length_squared() > EPS * EPS && side.dot(delta) > 0. {
+            let wi = delta.normalize();
+            let ray = Ray::new(p, wi, EPS, f32::INFINITY);
+            let density = lights.portal_pdf(ray);
+            if density > 0.
+                && lights.hit(ray, u32::MAX, true).0 == u32::MAX
+                && !visibility.blocked(ray, seed)
+            {
+                let (f, bsdf) = lobe.eval(wi, weight);
+                let w = if settings.sampling == MIS {
+                    power(density, bsdf)
+                } else {
+                    1.
+                };
+                total = product(environment(settings, sky, wi), f) * (w / density);
+            }
+        }
+    }
+    if lights.areas.is_empty() {
+        return total;
+    }
+    let u = if lights.areas.len() > 1 {
+        random(seed)
+    } else {
+        0.
+    };
+    let (id, pmf) = lights.select(p, side, u, u32::MAX);
+    if pmf <= 0. {
+        return total;
+    }
+    let s = lights.areas[id as usize];
     let (wi, d) = if s.radius == 0. {
         let delta = s.light + s.edge_u * random(seed) + s.edge_v * random(seed) - p;
         let d = delta.length();
         if d <= EPS {
-            return Vec3::ZERO;
+            return total;
         }
         (delta * (1. / d), d)
     } else {
         let delta = s.light - p;
         let d2 = delta.length_squared();
         if d2 <= s.radius * s.radius {
-            return Vec3::ZERO;
+            return total;
         }
         let span = sphere_span(s.radius, d2);
         let wi = around(delta * (1. / d2.sqrt()), 1. - random(seed) * span, seed);
         let d = sphere_distance(Ray::new(p, wi, EPS, f32::INFINITY), s.light, s.radius);
         if d < EPS || d == f32::INFINITY {
-            return Vec3::ZERO;
+            return total;
         }
         (wi, d)
     };
     if side.dot(wi) <= 0. {
-        return Vec3::ZERO;
+        return total;
     }
-    let light = light_pdf(s, p, wi, d, 1.);
+    let light = light_pdf(s, p, wi, d, pmf);
     if light <= 0. {
-        return Vec3::ZERO;
+        return total;
     }
     let (f, bsdf) = lobe.eval(wi, weight);
-    if f == Vec3::ZERO || visibility.blocked(Ray::new(p, wi, EPS, d - EPS), seed) {
-        return Vec3::ZERO;
+    let shadow = Ray::new(p, wi, EPS, d - EPS);
+    if f == Vec3::ZERO
+        || lights.hit(shadow, id, true).0 != u32::MAX
+        || visibility.blocked(shadow, seed)
+    {
+        return total;
     }
-    let w = if s.sampling == MIS {
+    let w = if settings.sampling == MIS {
         power(light, bsdf)
     } else {
         1.
     };
-    product(s.emission, f) * (w / light)
+    total + product(s.emission, f) * (w / light)
 }
 
 #[inline]
@@ -339,6 +376,7 @@ fn sample(
     maps: Maps<'_>,
     world: &World<'_>,
     sky: &[Vec3],
+    lights: Lights,
     seed: &mut u32,
 ) -> Pixel {
     let x = ((i % s.width) as f32 + random(seed)) / s.width as f32;
@@ -362,6 +400,7 @@ fn sample(
     let mut weight = Vec3::new(1., 1., 1.);
     let mut previous_pdf = 0.;
     let mut compete = false;
+    let mut previous_side = Vec3::ZERO;
     let dome = s.sky_width > 0;
     for depth in 0..=s.depth {
         let mut normal = Vec3::ZERO;
@@ -377,40 +416,42 @@ fn sample(
         let id = visibility.closest(&mut ray, &mut normal, seed);
         let data_pass = s.aov >= 1 && s.aov <= 3;
         let primary_light = depth == 0 && (data_pass || s.aov == 4 || s.aov == 5);
-        if s.radius >= 0. {
-            let light_t = if s.radius > 0. {
-                sphere_distance(ray, s.light, s.radius)
-            } else {
-                let a = ray.triangle_distance(s.light, s.edge_u, s.edge_v);
-                let b = ray.triangle_distance(s.light + s.edge_u + s.edge_v, -s.edge_u, -s.edge_v);
-                a.min(b)
-            };
-            if light_t >= ray.t_min && light_t < ray.t_max {
-                if !primary_light && (s.radius > 0. || s.light_normal.dot(ray.direction) < 0.) {
-                    let w = if compete {
-                        let light = light_pdf(s, ray.origin, ray.direction, light_t, 1.);
-                        if light <= 0. {
-                            1.
-                        } else if s.sampling == LIGHT {
-                            0.
-                        } else {
-                            power(previous_pdf, light)
-                        }
-                    } else {
+        let (source, leaf, light_t) = lights.hit(ray, u32::MAX, false);
+        if source != u32::MAX {
+            let area = lights.areas[source as usize];
+            if !primary_light && (area.radius > 0. || area.light_normal.dot(ray.direction) < 0.) {
+                let w = if compete {
+                    let pmf = lights.select(ray.origin, previous_side, 0., leaf).1;
+                    let light = light_pdf(area, ray.origin, ray.direction, light_t, pmf);
+                    if light <= 0. {
                         1.
-                    };
-                    let emission = product(weight, s.emission) * w;
-                    result.beauty = result.beauty + emission;
-                    if depth <= 1 {
-                        result.direct = result.direct + emission;
+                    } else if s.sampling == LIGHT {
+                        0.
+                    } else {
+                        power(previous_pdf, light)
                     }
+                } else {
+                    1.
+                };
+                let emission = product(weight, area.emission) * w;
+                result.beauty = result.beauty + emission;
+                if depth <= 1 {
+                    result.direct = result.direct + emission;
                 }
-                break;
             }
+            break;
         }
         if id == u32::MAX {
             if dome && !primary_light {
-                let env = product(weight, environment(s, sky, ray.direction));
+                let pdf = if compete { lights.portal_pdf(ray) } else { 0. };
+                let w = if pdf <= 0. {
+                    1.
+                } else if s.sampling == LIGHT {
+                    0.
+                } else {
+                    power(previous_pdf, pdf)
+                };
+                let env = product(weight, environment(s, sky, ray.direction)) * w;
                 result.beauty = result.beauty + env;
                 if depth <= 1 {
                     result.direct = result.direct + env;
@@ -497,7 +538,9 @@ fn sample(
             bounded: s.bounded != 0,
         };
         let delta = glossy && (material.alpha == 0. || eta == 1.);
-        compete = s.radius >= 0. && !delta && s.sampling != BSDF;
+        compete = (!lights.areas.is_empty() || !lights.portals.is_empty())
+            && !delta
+            && s.sampling != BSDF;
         spread = if glossy {
             (spread + material.alpha).min(1.)
         } else {
@@ -509,11 +552,21 @@ fn sample(
                 spread,
                 ..visibility
             };
-            let mut direct = illumination(p, geom, lobe, next, s, shadow, seed);
+            let mut direct = illumination(p, geom, lobe, next, s, lights, sky, shadow, seed);
             if eta > 0. {
                 // Refraction starts on the opposite side of the geometric surface.
-                direct =
-                    direct + illumination(hit - geom * EPS, -geom, lobe, next, s, shadow, seed);
+                direct = direct
+                    + illumination(
+                        hit - geom * EPS,
+                        -geom,
+                        lobe,
+                        next,
+                        s,
+                        lights,
+                        sky,
+                        shadow,
+                        seed,
+                    );
             }
             if depth == 0 {
                 result.direct = direct;
@@ -534,6 +587,7 @@ fn sample(
             0.
         };
         weight = next;
+        previous_side = if geom.dot(bounce) >= 0. { geom } else { -geom };
         let origin = if geom.dot(bounce) >= 0. {
             p
         } else {
@@ -569,6 +623,7 @@ pub(super) fn integrate(
     maps: Maps<'_>,
     world: &World<'_>,
     sky: &[Vec3],
+    lights: Lights,
     start: u64,
     end: u64,
     pixel: &mut Sum,
@@ -580,7 +635,17 @@ pub(super) fn integrate(
     for k in start..end {
         let mut seed =
             i ^ (k as u32).wrapping_mul(0x9e3779b9) ^ ((k >> 32) as u32).wrapping_mul(0x85ebca6b);
-        let path = sample(i, s, materials, material_ids, maps, world, sky, &mut seed);
+        let path = sample(
+            i,
+            s,
+            materials,
+            material_ids,
+            maps,
+            world,
+            sky,
+            lights,
+            &mut seed,
+        );
         sum.beauty = sum.beauty + path.beauty;
         sum.direct = sum.direct + path.direct;
     }

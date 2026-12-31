@@ -1,7 +1,7 @@
 //! Convert a resolved Crust snapshot to the flat buffers the CUDA kernel reads.
 use crate::{
     Result,
-    renderer::{Material, Settings, Surface, mtlx::Atlas},
+    renderer::{Light, Material, Settings, Surface, mtlx::Atlas},
     vec3::Vec3,
 };
 use crust_core::snapshot::{self, EmitterShape, Shading, Shape};
@@ -12,13 +12,63 @@ fn vec3([x, y, z]: [f32; 3]) -> Vec3 {
 }
 
 #[cfg(test)]
-pub fn load(path: &Path) -> Result<(Settings, Vec<Surface>, Vec<Vec3>)> {
+pub fn load(path: &Path) -> Result<(Fixture, Vec<Surface>, Vec<Vec3>)> {
     let (s, g, sky, atlas) = load_scene(path, 128)?;
     assert!(atlas.charts.is_empty());
     Ok((s, g, sky))
 }
 
-pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec<Vec3>, Atlas)> {
+#[cfg(test)]
+pub fn load_scene(path: &Path, size: u32) -> Result<(Fixture, Vec<Surface>, Vec<Vec3>, Atlas)> {
+    let Scene {
+        settings,
+        objects,
+        sky,
+        atlas,
+        lights,
+    } = load_full(path, size)?;
+    assert!(lights.len() <= 1, "use load_full for multiple lights");
+    let source = lights.first().copied().unwrap_or(Light {
+        light: Vec3::ZERO,
+        radius: -1.,
+        edge_u: Vec3::ZERO,
+        edge_v: Vec3::ZERO,
+        light_normal: Vec3::ZERO,
+        emission: Vec3::ZERO,
+    });
+    Ok((Fixture { settings, source }, objects, sky, atlas))
+}
+
+/// Single-light fixtures can adjust their source independently of device parameters.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct Fixture {
+    pub settings: Settings,
+    pub source: Light,
+}
+#[cfg(test)]
+impl std::ops::Deref for Fixture {
+    type Target = Settings;
+    fn deref(&self) -> &Settings {
+        &self.settings
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for Fixture {
+    fn deref_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+}
+
+pub struct Scene {
+    pub settings: Settings,
+    pub objects: Vec<Surface>,
+    pub sky: Vec<Vec3>,
+    pub atlas: Atlas,
+    pub lights: Vec<Light>,
+}
+
+pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
     let mut atlas = Atlas::default();
     let scene = snapshot::from_usd(path, &crust_assets::FileAssets::new())?;
     let (width, height) = scene.settings.get_dimensions();
@@ -94,13 +144,16 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec
     let mut sky_width = 0;
     let mut sky_height = 0;
     let mut world_to_light = [Vec3::X, Vec3::Y, Vec3::Z];
-    let dome = scene.background.as_ref().unwrap_or(&scene.light);
-    let sky_emission = vec3(dome.radiance);
-    if let EmitterShape::Dome {
-        map,
-        world_to_light: rotation,
-    } = &dome.shape
+    let mut sky_emission = Vec3::ZERO;
+    if let Some(snapshot::Emitter {
+        radiance,
+        shape: EmitterShape::Dome {
+            map,
+            world_to_light: rotation,
+        },
+    }) = &scene.background
     {
+        sky_emission = vec3(*radiance);
         world_to_light = rotation.map(vec3);
         sky_width = 1;
         sky_height = 1;
@@ -110,21 +163,32 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec
             sky = map.pixels().iter().map(|p| vec3(p.to_array())).collect();
         }
     }
-    let (light, radius, edge_u, edge_v, light_normal) = match scene.light.shape {
-        EmitterShape::Dome { .. } => (Vec3::ZERO, -1., Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
-        EmitterShape::Sphere { center, radius } => {
-            (vec3(center), radius, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
-        }
-        EmitterShape::Rect {
-            origin,
-            u,
-            v,
-            normal,
-        } => (vec3(origin), 0., vec3(u), vec3(v), vec3(normal)),
-    };
+    let mut lights = Vec::new();
+    for emitter in scene.area_lights {
+        let (light, radius, edge_u, edge_v, light_normal) = match emitter.shape {
+            EmitterShape::Dome { .. } => unreachable!(),
+            EmitterShape::Sphere { center, radius } => {
+                (vec3(center), radius, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
+            }
+            EmitterShape::Rect {
+                origin,
+                u,
+                v,
+                normal,
+            } => (vec3(origin), 0., vec3(u), vec3(v), vec3(normal)),
+        };
+        lights.push(Light {
+            light,
+            radius,
+            edge_u,
+            edge_v,
+            light_normal,
+            emission: vec3(emitter.radiance),
+        });
+    }
     let cam = scene.camera;
-    Ok((
-        Settings {
+    Ok(Scene {
+        settings: Settings {
             sampling: crate::renderer::MIS,
             bounded: 1,
             cutouts: atlas.has_cutouts() as u32,
@@ -140,12 +204,6 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec
             forward: vec3(cam.forward),
             near: cam.clipping[0],
             far: cam.clipping[1],
-            light,
-            radius,
-            edge_u,
-            edge_v,
-            light_normal,
-            emission: vec3(scene.light.radiance),
             width: width as u32,
             height: height as u32,
             samples,
@@ -155,5 +213,6 @@ pub fn load_scene(path: &Path, size: u32) -> Result<(Settings, Vec<Surface>, Vec
         objects,
         sky,
         atlas,
-    ))
+        lights,
+    })
 }

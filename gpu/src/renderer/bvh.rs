@@ -7,7 +7,7 @@ mod build;
 pub(crate) use build::Builder;
 pub(super) use build::build;
 mod trace;
-pub(super) use trace::{trace, trace_with};
+pub(super) use trace::{inverse, slab, trace, trace_with};
 
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
