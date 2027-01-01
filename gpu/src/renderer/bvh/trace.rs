@@ -140,17 +140,19 @@ pub(in crate::renderer) fn trace_with(
     let initial_seed = *seed;
     let d = ray.direction;
     let inv = Vec3::new(inverse(d.x), inverse(d.y), inverse(d.z));
-    let mut stack = [0u32; STACK];
-    let mut distance = [0f32; STACK];
-    distance[0] = ray.t_min;
+    // Only the prefix 0..len is live. Avoid clearing 512 bytes of local
+    // memory on every camera, continuation and shadow query.
+    let mut stack = [core::mem::MaybeUninit::<(u32, f32)>::uninit(); STACK];
+    stack[0].write((0, ray.t_min));
     let mut len = 1usize;
     let mut hit = u32::MAX;
     while len > 0 {
         len -= 1;
-        if distance[len] >= ray.t_max {
+        // SAFETY: the root and every pushed child are written before len grows.
+        let (id, distance) = unsafe { stack[len].assume_init() };
+        if distance >= ray.t_max {
             continue;
         }
-        let id = stack[len];
         if id & LEAF != 0 {
             let h = intersect(
                 &blocks[(id & !LEAF) as usize],
@@ -210,13 +212,16 @@ pub(in crate::renderer) fn trace_with(
                 return hit;
             }
             let mut j = len;
-            while j > start && distance[j - 1] < t {
-                stack[j] = stack[j - 1];
-                distance[j] = distance[j - 1];
+            while j > start {
+                // SAFETY: j - 1 is in the initialized prefix, below the insertion slot.
+                let previous = unsafe { stack[j - 1].assume_init() };
+                if !(previous.1 < t) {
+                    break;
+                }
+                stack[j].write(previous);
                 j -= 1;
             }
-            stack[j] = target;
-            distance[j] = t;
+            stack[j].write((target, t));
             len += 1;
         }
     }
