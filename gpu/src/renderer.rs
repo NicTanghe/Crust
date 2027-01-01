@@ -199,7 +199,7 @@ mod kernels {
         base: u32,
         pixels: u32,
         active: &[u32],
-        queue: &[Pending],
+        queue: &[u32],
         mut partial: DisjointSlice<Pixel>,
     ) {
         let idx = thread::index_1d();
@@ -208,7 +208,9 @@ mod kernels {
         if i >= pixels * s.split {
             return;
         }
-        let resume = queue[i as usize];
+        // SAFETY: the queue contains all planes for pixels * split slots.
+        // The camera launch set every depth and populated all live rays.
+        let resume = unsafe { Pending::load(queue.as_ptr(), pixels * s.split, i) };
         let job = base + i % pixels;
         let index = if active.is_empty() {
             job
@@ -257,8 +259,10 @@ mod kernels {
         }
     }
 
+    // Keep two blocks resident on sm_86. Without this hint the SoA
+    // stores raised register usage even when splitting was disabled.
     #[kernel]
-    #[launch_bounds(256)]
+    #[launch_bounds(256, 2)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn render_constant(
         params: &[Settings],
@@ -279,7 +283,7 @@ mod kernels {
         base: u32,
         jobs: u32,
         active: &[u32],
-        queue: DisjointSlice<Pending>,
+        queue: DisjointSlice<u32>,
         partial: DisjointSlice<Pixel>,
         output: DisjointSlice<Sum>,
     ) {
@@ -343,7 +347,7 @@ mod kernels {
         jobs: u32,
         resuming: u32,
         active: &[u32],
-        queue: DisjointSlice<Pending>,
+        queue: DisjointSlice<u32>,
         partial: DisjointSlice<Pixel>,
         output: DisjointSlice<Sum>,
     ) {
@@ -421,7 +425,7 @@ fn trace_jobs<const CONSTANT: bool>(
     jobs: u32,
     resuming: u32,
     active: &[u32],
-    mut queue: DisjointSlice<Pending>,
+    mut queue: DisjointSlice<u32>,
     mut partial: DisjointSlice<Pixel>,
     mut output: DisjointSlice<Sum>,
     maps: Maps<'_>,
@@ -440,7 +444,7 @@ fn trace_jobs<const CONSTANT: bool>(
         let (resume, branches) = unsafe {
             let ptr = queue.as_mut_ptr();
             let ray = if child {
-                *ptr.add(i as usize)
+                Pending::load(ptr, jobs, i)
             } else {
                 Pending::EMPTY
             };
@@ -736,7 +740,7 @@ fn render_configured(
     let mut stats = DeviceBuffer::<Stats>::zeroed(&stream, if track { count as usize } else { 0 })?;
     let capacity = tile * s.split;
     let entries = if s.split > 1 { capacity as usize } else { 0 };
-    let mut queue = DeviceBuffer::<Pending>::zeroed(&stream, entries)?;
+    let mut queue = DeviceBuffer::<u32>::zeroed(&stream, entries * split::PLANES)?;
     let mut partial =
         DeviceBuffer::<Pixel>::zeroed(&stream, entries + if track { tile as usize } else { 0 })?;
     if entries > 0 {

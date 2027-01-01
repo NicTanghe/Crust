@@ -9,7 +9,7 @@ use super::{
 pub(crate) const MAX_SPLIT: u32 = 8;
 
 #[repr(C)]
-#[derive(Clone, Copy, cuda_core::DeviceCopy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Pending {
     pub origin: Vec3,
     // Zero marks an unused entry. A continuation always starts after a hit.
@@ -38,11 +38,42 @@ impl Pending {
     };
 }
 
-const _: () = assert!(size_of::<Pending>() == 68);
+// Each field occupies a contiguous plane, indexed by branch * pixels + lane.
+// Use the current tile's live extent as pitch, including a short final tile.
+// Integer fields are stored directly and floats retain their exact bits.
+pub(super) const PLANES: usize = 17;
+const _: () = assert!(size_of::<Pending>() == PLANES * size_of::<u32>());
+
+impl Pending {
+    /// SAFETY: queue contains PLANES initialized planes of pitch words,
+    /// slot < pitch, and the producer has finished writing this tile.
+    #[inline(always)]
+    pub unsafe fn load(queue: *const u32, pitch: u32, slot: u32) -> Self {
+        // SAFETY: each field below lies in 0..PLANES.
+        let read = |field: u32| unsafe { *queue.add((field * pitch + slot) as usize) };
+        let depth = read(0);
+        if depth == 0 {
+            return Self::EMPTY;
+        }
+        let float = |field| f32::from_bits(read(field));
+        let vector = |field: u32| Vec3::new(float(field), float(field + 1), float(field + 2));
+        Self {
+            depth,
+            origin: vector(1),
+            direction: vector(4),
+            side: vector(7),
+            diameter: float(10),
+            weight: vector(11),
+            rr_scale: float(14),
+            seed: read(15),
+            density: float(16),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Branches {
-    slots: *mut Pending,
+    slots: *mut u32,
     stride: u32,
     pub count: u32,
 }
@@ -54,10 +85,10 @@ impl Branches {
         count: 1,
     };
 
-    /// SAFETY: for count > 1, the caller owns the entries at offsets
-    /// j * stride from slots for every j in 0..count for this launch.
+    /// SAFETY: for count > 1, slots points to this lane in the first
+    /// plane. The caller owns its column in every branch and field.
     #[inline]
-    pub unsafe fn new(slots: *mut Pending, stride: u32, count: u32) -> Self {
+    pub unsafe fn new(slots: *mut u32, stride: u32, count: u32) -> Self {
         Self {
             slots,
             stride,
@@ -65,13 +96,29 @@ impl Branches {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn store(self, branch: u32, ray: Pending) {
         if self.count > 1 && branch < self.count {
-            // SAFETY: new guarantees exclusive ownership of these slots.
-            unsafe {
-                *self.slots.add((branch * self.stride) as usize) = ray;
-            }
+            let pitch = self.stride * self.count;
+            let slot = branch * self.stride;
+            // SAFETY: new guarantees exclusive access to this lane in all planes.
+            let write = |field: u32, value| unsafe {
+                *self.slots.add((field * pitch + slot) as usize) = value;
+            };
+            let vector = |field: u32, v: Vec3| {
+                write(field, v.x.to_bits());
+                write(field + 1, v.y.to_bits());
+                write(field + 2, v.z.to_bits());
+            };
+            write(0, ray.depth);
+            vector(1, ray.origin);
+            vector(4, ray.direction);
+            vector(7, ray.side);
+            write(10, ray.diameter.to_bits());
+            vector(11, ray.weight);
+            write(14, ray.rr_scale.to_bits());
+            write(15, ray.seed);
+            write(16, ray.density.to_bits());
         }
     }
 
@@ -79,7 +126,9 @@ impl Branches {
     pub fn clear(self) {
         if self.count > 1 {
             for j in 0..self.count {
-                self.store(j, Pending::EMPTY);
+                // SAFETY: depth is the first plane. A zero invalidates
+                // the entire entry even when other fields hold old data.
+                unsafe { *self.slots.add((j * self.stride) as usize) = 0 };
             }
         }
     }
@@ -116,6 +165,54 @@ mod tests {
         Result,
         renderer::{Builder, Material, Surface, material::MATTE, render_frames, transport::EPS},
     };
+
+    #[test]
+    fn queue_planes_round_trip_and_clear_reused_tiles() {
+        let mut words = vec![u32::MAX; PLANES * 35 * MAX_SPLIT as usize];
+        for (pixels, count) in [(35, MAX_SPLIT), (13, 3), (1, 2)] {
+            let pitch = pixels * count;
+            let make = |slot: u32| Pending {
+                depth: slot + 1,
+                origin: Vec3::new(slot as f32, -1., 2.),
+                direction: Vec3::new(3., 4., 5.),
+                side: Vec3::new(6., 7., 8.),
+                diameter: 9.,
+                weight: Vec3::new(10., 11., 12.),
+                rr_scale: 13.,
+                seed: u32::MAX - slot,
+                density: -1.,
+            };
+            for i in 0..pixels {
+                // SAFETY: words covers every plane and each lane owns its column.
+                let branches =
+                    unsafe { Branches::new(words.as_mut_ptr().add(i as usize), pixels, count) };
+                for j in 0..count {
+                    branches.store(j, make(j * pixels + i));
+                }
+            }
+            for slot in 0..pitch {
+                // SAFETY: all slots were written above.
+                let ray = unsafe { Pending::load(words.as_ptr(), pitch, slot) };
+                assert_eq!(ray, make(slot));
+                assert_eq!(words[slot as usize], slot + 1);
+            }
+            // SAFETY: invalidate the first pixel of every branch in the tile.
+            unsafe { Branches::new(words.as_mut_ptr(), pixels, count) }.clear();
+            for slot in 0..pitch {
+                // SAFETY: all slots are initialized, including invalidated ones.
+                let ray = unsafe { Pending::load(words.as_ptr(), pitch, slot) };
+                assert_eq!(
+                    ray,
+                    if slot % pixels == 0 {
+                        Pending::EMPTY
+                    } else {
+                        make(slot)
+                    }
+                );
+            }
+        }
+        Branches::NONE.clear();
+    }
 
     #[test]
     fn rotations_and_queue_limits() {

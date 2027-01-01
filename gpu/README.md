@@ -154,6 +154,7 @@ python3 tools/bench_registers.py --kernel resume_constant --arch sm_86 --caps 19
 The script assembles the default kernel and temporary copies with a register
 limit on the selected kernel (default `render`). It checks the allocated count
 and prints a Markdown table.
+Forced caps replace any minimum-block hint in the temporary PTX copy.
 Stack bytes refer to the entry point. Spill bytes sum the static compiler
 reports for the entry and its device functions. These counts do not measure
 runtime traffic or predict elapsed time. The executable stays unchanged.
@@ -680,11 +681,18 @@ gives each branch its own random stream for later scattering. With four
 branches, each carries one quarter of the sampled throughput. MIS compares
 four times the BSDF density with the light density at that vertex only.
 
-The [flat queue](src/renderer/split.rs) groups the same branch index across
-pixels. CUDA launches on one stream produce rays, trace each continuation
-and sum the results in a fixed order. The queue and result buffers use at
-most 64 MiB combined. Larger images run in tiles. Empty slots are skipped
-during tracing. A single-ray render allocates no queue storage.
+The [continuation queue](src/renderer/split.rs) uses a structure of arrays.
+Each of the 17 scalar fields occupies one contiguous plane in a single
+allocation. Within a plane, neighboring lanes access neighboring pixels
+of the same branch. The layout costs 68 bytes per queued ray. A zero depth
+marks an unused slot, so clearing the queue only writes the depth plane.
+
+CUDA launches on one stream produce rays, trace each continuation and sum
+the results in a fixed order. The queue and result buffers use at most
+64 MiB combined. Larger images run in tiles. A single-ray render allocates
+no queue storage. The constant-material camera kernel requests two blocks
+per multiprocessor to keep the queue writes from increasing register pressure
+on unsplit paths.
 
 Splitting can reduce indirect noise at a fixed camera sample count.
 It also costs extra work and does not add camera samples at silhouettes.

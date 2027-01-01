@@ -15,8 +15,10 @@ def measure(assembler, ptx, arch, cap, output, kernel):
     if cap:
         # Scope the limit to the selected kernel. Global --maxrregcount can be ignored
         # when PTX specifies the kernel launch dimensions.
+        # A forced cap replaces the minimum-block hint in the temporary
+        # copy only. Preserve the required block shape in either case.
         source, matches = re.subn(
-            rf"(?m)^([ \t]*\.reqntid[^\n]*// @{kernel}[ \t]*)$",
+            rf"(?m)^([ \t]*\.reqntid[^\n]*?)(?:\n[ \t]*\.minnctapersm \d+)?[ \t]*// @{kernel}[ \t]*$",
             rf"\g<1>\n.maxnreg {cap}",
             ptx.read_text(),
         )
