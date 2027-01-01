@@ -201,6 +201,7 @@ mod tests {
                 Builder::Msah,
                 false,
                 Policy::default(),
+                &Default::default(),
                 |pixels, _, _, _| {
                     reference.extend_from_slice(pixels);
                     Ok(false)
@@ -217,6 +218,7 @@ mod tests {
                 Builder::Msah,
                 true,
                 policy,
+                &Default::default(),
                 |pixels, n, counts, done| {
                     frames.push(n);
                     assert!(!done);
@@ -255,6 +257,7 @@ mod tests {
             Builder::Msah,
             false,
             policy,
+            &Default::default(),
             |_, n, counts, done| {
                 assert!(done);
                 assert_eq!(n, 13);

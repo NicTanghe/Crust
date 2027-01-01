@@ -24,6 +24,8 @@ pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
 mod output;
+mod profile;
+use profile::Profile;
 pub(crate) mod roulette;
 pub(crate) mod sampler;
 mod split;
@@ -385,6 +387,7 @@ fn render_lit(
         builder,
         live,
         Policy::default(),
+        &Profile::default(),
         |pixels, n, _, _| frame(pixels, n),
     )
 }
@@ -399,6 +402,7 @@ fn render_configured(
     builder: Builder,
     live: bool,
     policy: Policy,
+    profile: &Profile,
     frame: impl FnMut(&[Sum], u64, &[u64], bool) -> Result<bool>,
 ) -> Result<()> {
     if !portals.is_empty() && s.sky_width == 0 {
@@ -410,6 +414,7 @@ fn render_configured(
     if (1..=3).contains(&s.aov) {
         s.split = 1;
     }
+    let t = profile.stamp();
     let light_nodes = lights::build(areas);
     let host_aliases = environment::build(&mut s, sky)?;
     println!(
@@ -419,28 +424,33 @@ fn render_configured(
         portals.len(),
         host_aliases.len()
     );
+    profile.finish("lights", t, 0);
+    let t = profile.stamp();
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
-    let params = DeviceBuffer::from_host(&stream, &[s])?;
-    let samples = DeviceBuffer::from_host(&stream, &sampler::tables(s.sampler))?;
-    let terms = DeviceBuffer::from_host(&stream, &atlas.terms)?;
-    let charts = DeviceBuffer::from_host(&stream, &atlas.charts)?;
-    let graph = DeviceBuffer::from_host(&stream, &atlas.nodes)?;
-    let values = DeviceBuffer::from_host(&stream, &atlas.values)?;
-    let cells = DeviceBuffer::from_host(&stream, &atlas.cells)?;
-    let code = DeviceBuffer::from_host(&stream, &atlas.code)?;
+    profile.finish("cuda_context", t, 0);
+    profile.device(&stream)?;
+    let params = profile.upload(&stream, &[s])?;
+    let samples = profile.upload(&stream, &sampler::tables(s.sampler))?;
+    let terms = profile.upload(&stream, &atlas.terms)?;
+    let charts = profile.upload(&stream, &atlas.charts)?;
+    let graph = profile.upload(&stream, &atlas.nodes)?;
+    let values = profile.upload(&stream, &atlas.values)?;
+    let cells = profile.upload(&stream, &atlas.cells)?;
+    let code = profile.upload(&stream, &atlas.code)?;
 
     let mut sources = areas.to_vec();
     lights::set_leaves(&mut sources, &light_nodes);
-    let areas = DeviceBuffer::from_host(&stream, &sources)?;
+    let areas = profile.upload(&stream, &sources)?;
     drop(sources);
-    let light_nodes = DeviceBuffer::from_host(&stream, &light_nodes)?;
-    let portals = DeviceBuffer::from_host(&stream, portals)?;
-    let aliases = DeviceBuffer::from_host(&stream, &host_aliases)?;
+    let light_nodes = profile.upload(&stream, &light_nodes)?;
+    let portals = profile.upload(&stream, portals)?;
+    let aliases = profile.upload(&stream, &host_aliases)?;
     drop(host_aliases);
-    let environment = DeviceBuffer::from_host(&stream, sky)?;
+    let environment = profile.upload(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
+    profile.finish("bvh_build", Some(start).filter(|_| profile.enabled()), 0);
     println!(
         "BVH {builder:?} | {} primitives | {} nodes | {} leaf blocks | {} bytes excluding attributes | CPU build {:?}",
         objects.len(),
@@ -449,22 +459,24 @@ fn render_configured(
         tree.nodes.len() * 64 + tree.blocks.len() * 128,
         start.elapsed()
     );
-    let nodes = DeviceBuffer::from_host(&stream, &tree.nodes)?;
-    let blocks = DeviceBuffer::from_host(&stream, &tree.blocks)?;
+    let nodes = profile.upload(&stream, &tree.nodes)?;
+    let blocks = profile.upload(&stream, &tree.blocks)?;
     let (palette, ids) = material::palette(&tree.materials);
     println!(
         "{} shared materials | {} bytes including primitive indices",
         palette.len(),
         size_of_val(palette.as_slice()) + size_of_val(ids.as_slice())
     );
-    let attributes = DeviceBuffer::from_host(&stream, &palette)?;
-    let material_ids = DeviceBuffer::from_host(&stream, &ids)?;
+    let attributes = profile.upload(&stream, &palette)?;
+    let material_ids = profile.upload(&stream, &ids)?;
     drop((palette, ids));
     drop(tree);
     let count = s.width * s.height;
 
     // SAFETY: this crate embeds the CUDA bundle compiled for kernels.
+    let t = profile.stamp();
     let module = unsafe { kernels::load(&ctx)? };
+    profile.finish("module_load", t, 0);
     let config = crust_core::config();
     let (texels, tiles) = mtlx::filter::upload(
         &stream,
@@ -472,7 +484,32 @@ fn render_configured(
         &atlas.texels,
         &atlas.tiles,
         config.tex_mip && config.ray_cones,
+        profile,
     )?;
+    profile.collect()?;
+    if profile.enabled() {
+        profile.buffers(
+            "scene",
+            params.num_bytes()
+                + samples.num_bytes()
+                + terms.num_bytes()
+                + charts.num_bytes()
+                + graph.num_bytes()
+                + values.num_bytes()
+                + cells.num_bytes()
+                + code.num_bytes()
+                + areas.num_bytes()
+                + light_nodes.num_bytes()
+                + portals.num_bytes()
+                + aliases.num_bytes()
+                + environment.num_bytes()
+                + nodes.num_bytes()
+                + blocks.num_bytes()
+                + attributes.num_bytes()
+                + material_ids.num_bytes(),
+        );
+        profile.buffers("textures", texels.num_bytes() + tiles.num_bytes());
+    }
     let overflow = atlas.peak.saturating_sub(mtlx::LOCAL);
     // Keep both the continuation queue and MaterialX scratch bounded.
     let adaptive = policy.threshold > 0.;
@@ -506,12 +543,19 @@ fn render_configured(
         capacity.min((4_194_304 / overflow).max(1))
     };
     let mut scratch = DeviceBuffer::<Value>::zeroed(&stream, (overflow * workers) as usize)?;
+    profile.buffers(
+        "queue_and_partials",
+        queue.num_bytes() + partial.num_bytes(),
+    );
+    profile.buffers("material_scratch", scratch.num_bytes());
+    profile.buffers("statistics", stats.num_bytes());
     let grid = |n: u32| LaunchConfig1D::new(n.div_ceil(BLOCK_SIZE), BLOCK_SIZE, 0);
     progressive(
         s,
         &stream,
         live,
         policy,
+        profile,
         frame,
         |start, end, out, active, flags| {
             let jobs = if track {
@@ -533,42 +577,48 @@ fn render_configured(
                               partial: &mut DeviceBuffer<Pixel>,
                               out: &mut DeviceBuffer<Sum>|
              -> Result<()> {
-                module.render(
+                profile.kernel(
                     &stream,
-                    if child { &secondary } else { &primary },
-                    &params,
-                    &samples,
-                    history,
-                    &attributes,
-                    &material_ids,
-                    &blocks,
-                    &nodes,
-                    &environment,
-                    &aliases,
-                    &areas,
-                    &light_nodes,
-                    &portals,
-                    &charts,
-                    &terms,
-                    &graph,
-                    &values,
-                    &code,
-                    &tiles,
-                    &cells,
-                    &texels,
-                    start,
-                    end,
-                    &mut scratch,
-                    workers,
-                    base,
-                    jobs,
-                    child as u32,
-                    active,
-                    &mut queue,
-                    partial,
-                    out,
-                )?;
-                Ok(())
+                    if child { "split_paths" } else { "camera_paths" },
+                    || {
+                        module.render(
+                            &stream,
+                            if child { &secondary } else { &primary },
+                            &params,
+                            &samples,
+                            history,
+                            &attributes,
+                            &material_ids,
+                            &blocks,
+                            &nodes,
+                            &environment,
+                            &aliases,
+                            &areas,
+                            &light_nodes,
+                            &portals,
+                            &charts,
+                            &terms,
+                            &graph,
+                            &values,
+                            &code,
+                            &tiles,
+                            &cells,
+                            &texels,
+                            start,
+                            end,
+                            &mut scratch,
+                            workers,
+                            base,
+                            jobs,
+                            child as u32,
+                            active,
+                            &mut queue,
+                            partial,
+                            out,
+                        )?;
+                        Ok(())
+                    },
+                )
             };
             if !track && s.split == 1 {
                 return launch(start, end, 0, count, false, &stats, &mut partial, out);
@@ -599,24 +649,32 @@ fn render_configured(
                         )?;
                     }
                     if track {
-                        module.adaptive_merge(
-                            &stream,
-                            &update,
-                            &partial,
-                            active,
-                            base,
-                            pixels,
-                            branches,
-                            s.width,
-                            s.height,
-                            (adaptive && sample + 1 == end && end >= policy.min as u64) as u32,
-                            policy.threshold,
-                            out,
-                            &mut stats,
-                            flags,
-                        )?;
+                        profile.kernel(&stream, "adaptive_merge", || {
+                            module.adaptive_merge(
+                                &stream,
+                                &update,
+                                &partial,
+                                active,
+                                base,
+                                pixels,
+                                branches,
+                                s.width,
+                                s.height,
+                                (adaptive && sample + 1 == end && end >= policy.min as u64) as u32,
+                                policy.threshold,
+                                out,
+                                &mut stats,
+                                flags,
+                            )?;
+                            Ok(())
+                        })?;
                     } else {
-                        module.merge_rays(&stream, &merge, &partial, base, pixels, s.split, out)?;
+                        profile.kernel(&stream, "merge_rays", || {
+                            module.merge_rays(
+                                &stream, &merge, &partial, base, pixels, s.split, out,
+                            )?;
+                            Ok(())
+                        })?;
                     }
                 }
             }
@@ -630,6 +688,7 @@ fn progressive(
     stream: &cuda_core::CudaStream,
     live: bool,
     policy: Policy,
+    profile: &Profile,
     mut frame: impl FnMut(&[Sum], u64, &[u64], bool) -> Result<bool>,
     mut launch: impl FnMut(
         u64,
@@ -652,8 +711,14 @@ fn progressive(
     let mut ids: Vec<_> = (0..tiles).collect();
     let mut counts = vec![0u64; if adaptive { ids.len() } else { 0 }];
     let mut passed_at = vec![0u64; counts.len()];
+    let t = profile.stamp();
     let mut active = DeviceBuffer::from_host(stream, &ids)?;
+    if !ids.is_empty() {
+        profile.finish("tile_upload", t, active.num_bytes());
+    }
     let mut flags = DeviceBuffer::<u32>::zeroed(stream, ids.len().div_ceil(8))?;
+    profile.buffers("accumulation", out.num_bytes());
+    profile.buffers("tile_lists", active.num_bytes() + flags.num_bytes());
     let mut start = 0u64;
     let target = u64::from(s.samples);
     let floor = u64::from(policy.min);
@@ -673,7 +738,11 @@ fn progressive(
             }
         }
         if adaptive && end >= floor {
+            profile.collect()?;
+            let t = profile.stamp();
             let votes = flags.to_host_vec(stream)?;
+            profile.finish("vote_readback", t, flags.num_bytes());
+            let t = profile.stamp();
             let mut slot = 0;
             ids.retain(|&id| {
                 let busy = votes[slot / 8] & (15 << (4 * (slot % 8))) != 0;
@@ -687,17 +756,34 @@ fn progressive(
                 // A short batch at a snapshot boundary cannot confirm a tile early.
                 *first == 0 || end - *first < 8
             });
+            profile.finish("tile_compaction", t, 0);
             if !ids.is_empty() && ids.len() != active.len() && (live || end < target) {
+                let t = profile.stamp();
                 active = DeviceBuffer::from_host(stream, &ids)?;
+                profile.finish("tile_upload", t, active.num_bytes());
                 flags = DeviceBuffer::zeroed(stream, ids.len().div_ceil(8))?;
             }
         }
         let done = adaptive && ids.is_empty();
         if live || end == target || done {
+            profile.collect()?;
+            let t = profile.stamp();
             out.copy_to_host(stream, &mut host)?;
-            if !frame(&host, end, &counts, done)? || !live || done {
-                break;
+            profile.finish("image_readback", t, out.num_bytes());
+            if frame(&host, end, &counts, done)? && live && !done {
+                continue;
             }
+            if profile.enabled() {
+                let total = if counts.is_empty() {
+                    end * count as u64
+                } else {
+                    (0..count)
+                        .map(|i| counts[adaptive::tile_id(i, s.width)])
+                        .sum()
+                };
+                profile.samples(total);
+            }
+            break;
         }
     }
     Ok(())
@@ -706,6 +792,8 @@ fn progressive(
 pub fn run(
     path: &std::path::Path,
     preview: bool,
+    profiling: bool,
+    profile_json: Option<&str>,
     output: Option<&str>,
     spp: Option<u32>,
     options: adaptive::Options,
@@ -720,7 +808,9 @@ pub fn run(
     bake_size: u32,
     portals: &[Portal],
 ) -> Result<()> {
+    let profile = Profile::new(profiling);
     let output = output.map(output::Output::parse).transpose()?;
+    let t = profile.stamp();
     let crate::scene::Scene {
         settings: mut s,
         adaptive: defaults,
@@ -730,6 +820,7 @@ pub fn run(
         lights: areas,
         portals: mut windows,
     } = super::scene::load_full(path, bake_size)?;
+    profile.finish("usd_import", t, 0);
     if let Some(depth) = rr_depth {
         s.rr_depth = depth;
         s.rr = roulette::THROUGHPUT;
@@ -821,6 +912,7 @@ pub fn run(
         builder,
         preview,
         policy,
+        &profile,
         |pixels, samples, counts, done| {
             let divisor = |i: usize| {
                 if counts.is_empty() {
@@ -851,12 +943,16 @@ pub fn run(
             let colors = |direct| (0..pixels.len()).map(move |i| pixel(i, direct));
             if samples == u64::from(s.samples) || (done && samples < u64::from(s.samples)) {
                 if let Some(output) = output {
+                    let t = profile.stamp();
                     output.save(s.width, s.height, aov, |i| pixel(i, false))?;
+                    profile.finish("image_output", t, 0);
                 }
             }
             if let Some(view) = &mut window {
                 loop {
+                    let t = profile.stamp();
                     let open = view.update(colors(view.direct), &label)?;
+                    profile.finish("preview", t, 0);
                     if !done || !open {
                         return Ok(open);
                     }
@@ -865,7 +961,8 @@ pub fn run(
                 Ok(false)
             }
         },
-    )
+    )?;
+    profile.report(profile_json, path, &s, name, policy)
 }
 
 #[cfg(test)]

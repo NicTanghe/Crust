@@ -26,11 +26,12 @@ pub(crate) fn upload(
     base: &[Value],
     tiles: &[Tile],
     enabled: bool,
+    profile: &crate::renderer::profile::Profile,
 ) -> Result<(DeviceBuffer<Value>, DeviceBuffer<Tile>)> {
     if !enabled || base.is_empty() {
         return Ok((
-            DeviceBuffer::from_host(stream, base)?,
-            DeviceBuffer::from_host(stream, tiles)?,
+            profile.upload(stream, base)?,
+            profile.upload(stream, tiles)?,
         ));
     }
     let mut layout = tiles.to_vec();
@@ -58,8 +59,10 @@ pub(crate) fn upload(
         // aliases. Each launch reads and writes disjoint ranges on one stream.
         Ok(unsafe { DeviceBuffer::from_storage_copy(storage, len as usize)? })
     };
+    let t = profile.stamp();
     region(0, base.len() as u32)?.copy_from_host(stream, base)?;
-    let descriptors = DeviceBuffer::from_host(stream, &layout)?;
+    profile.finish("scene_upload", t, size_of_val(base));
+    let descriptors = profile.upload(stream, &layout)?;
     for &tile in &layout {
         let mut src = tile;
         while src.width > 1 || src.height > 1 {
@@ -71,7 +74,10 @@ pub(crate) fn upload(
                 BLOCK_SIZE,
                 0,
             ))?;
-            module.reduce(stream, &launch, &input, src.width, src.height, &mut output)?;
+            profile.kernel(stream, "mipmap", || {
+                module.reduce(stream, &launch, &input, src.width, src.height, &mut output)?;
+                Ok(())
+            })?;
             src = dst;
         }
     }
@@ -275,7 +281,7 @@ mod tests {
                 pixels.push(Value([j as f32, i as f32, 2., (j == 0) as u32 as f32]));
             }
         }
-        let (data, desc) = upload(&stream, &module, &pixels, &tiles, true)?;
+        let (data, desc) = upload(&stream, &module, &pixels, &tiles, true, &Default::default())?;
         let values = data.to_host_vec(&stream)?;
         for (i, tile) in desc.to_host_vec(&stream)?.into_iter().enumerate() {
             let count = (tile.width * tile.height) as f32;

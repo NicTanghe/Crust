@@ -11,6 +11,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut portals = Vec::new();
     let mut preview = false;
+    let mut profile = false;
+    let mut profile_json = None;
     let mut intervals = false;
     let mut input = None;
     let mut output = None;
@@ -121,10 +123,19 @@ fn main() -> Result<()> {
                 })
             }
             "--preview" => preview = true,
+            "--profile" => profile = true,
+            "--profile-json" => {
+                let file = args.next().ok_or("missing profile JSON path")?;
+                if !file.to_ascii_lowercase().ends_with(".json") {
+                    return Err("--profile-json expects a .json path".into());
+                }
+                profile_json = Some(file);
+                profile = true;
+            }
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG or EXR path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--rr off|throughput|variance] [--rr-depth N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png|image.exr]\nPreview continues until closed. --spp sets the snapshot or headless render count.\nRussian roulette defaults to off for max depth 1–8 and throughput after 8 bounces for max depth 9+.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--profile] [--profile-json timings.json] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--rr off|throughput|variance] [--rr-depth N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png|image.exr]\nPreview continues until closed. --spp sets the snapshot or headless render count.\nRussian roulette defaults to off for max depth 1–8 and throughput after 8 bounces for max depth 9+.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -136,6 +147,8 @@ fn main() -> Result<()> {
         (Some(path), false) => renderer::run(
             std::path::Path::new(&path),
             preview,
+            profile,
+            profile_json.as_deref(),
             output.as_deref(),
             spp,
             adaptive,
@@ -150,6 +163,7 @@ fn main() -> Result<()> {
             bake.unwrap_or(128),
             &portals,
         ),
+        _ if profile => Err("--profile and --profile-json require -i".into()),
         _ if rr.is_some() || rr_depth.is_some() => Err("--rr and --rr-depth require -i".into()),
         _ if adaptive.enabled => Err("--adaptive, --min-spp and --threshold require -i".into()),
         _ if !portals.is_empty() => Err("--portal requires -i".into()),

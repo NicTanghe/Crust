@@ -28,6 +28,7 @@ mode selection until the RGB renderer is working.
 | MaterialX opacity | Any-hit traversal and conservative software opacity micromaps |
 | MaterialX graph evaluation | Last-use slot allocation, common expression reuse and GPU spill storage |
 | AOVs | Beauty, direct, albedo, normal, UV, diffuse and specular |
+| [CUDA profiling](#cuda-profiling) | Optional kernel and host timings, transfer sizes and JSON reports |
 | Image output | Linear float32 OpenEXR or 8-bit PNG, one RGB pass per file |
 | Specialised GPU shader compilation | Later. Compile frequently used MaterialX graphs into dedicated GPU code and retain the interpreter for other graphs. |
 | Spectral rendering | After RGB validation |
@@ -89,6 +90,46 @@ as light bounces off the ceiling and walls. Press **Esc** to close.
 The sample count and maximum depth come from USD. Use `--spp` to override
 the sample count. Current limits are 16,777,216 pixels, 1–4096 samples for
 a finite render and 1–32 surface bounces.
+
+## CUDA profiling
+
+From `gpu/`, use `--profile` for terminal output. Use `--profile-json` to
+also save the timings, device, arguments, camera sample count and buffer sizes.
+
+```bash
+cargo oxide run -- -i ../samples/rectlight.usda --spp 4 --split 4 --profile-json target/profile.json
+```
+
+- CUDA events measure elapsed time on the render stream. Camera paths and split
+  continuations use the same CUDA kernel and appear separately in this report.
+  Calls count launches. One launch can process several samples or part of an image.
+- Host times cover selected stages, including allocation during uploads and
+  image encoding during output. MiB counts transferred data. Render buffer
+  sizes describe explicit allocations and exclude driver memory and JIT code.
+- End-to-end time includes scene loading, CUDA setup, any JIT compilation,
+  rendering, readback and output. Preview reports when the window closes and
+  includes time spent waiting for the user. Use headless runs for comparisons.
+- Event recording adds overhead. The profiler waits at readbacks, after mipmap
+  generation and every 256 pending launches. Run once to warm the driver cache,
+  then repeat with the GPU idle. Check throughput separately with profiling off.
+
+For an independent kernel timeline, run the built executable with Nsight Systems.
+Choose a fresh output name for each capture.
+
+```bash
+/usr/local/cuda/bin/nsys profile --trace=cuda --sample=none --cpuctxsw=none \
+  --output=target/crust-trace target/release/crust-gpu \
+  -i ../samples/rectlight.usda --spp 4 --split 4
+/usr/local/cuda/bin/nsys stats --report cuda_gpu_kern_sum target/crust-trace.nsys-rep
+```
+
+For occupancy and hardware counters use Nsight Compute where the driver allows
+counter access. The built-in event profiler needs no counter permissions.
+
+```bash
+/usr/local/cuda/bin/ncu --set basic --kernel-name render --launch-count 1 \
+  target/release/crust-gpu -i ../samples/rectlight.usda --spp 4
+```
 
 ## MaterialX and render passes
 

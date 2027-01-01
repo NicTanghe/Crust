@@ -278,6 +278,7 @@ dependencies = [
  "openqmc-rs",
  "openusd",
  "png",
+ "serde_json",
 ]
 
 [[package]]

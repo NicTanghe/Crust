@@ -19,3 +19,4 @@ exr = "1.74.3"
 crust-core = { path = "../crates/crust-core" }
 crust-assets = { path = "../crates/crust-assets" }
 openqmc-rs = "0.2.4"
+serde_json = "1"
