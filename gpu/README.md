@@ -133,9 +133,13 @@ counter access. The built-in event profiler needs no counter permissions.
 
 Constant-material scenes with analytic lights use `render_constant` for camera
 rays and `resume_constant` for queued split rays. The latter runs one path per
-lane and skips camera setup. Both compile out MaterialX evaluation. Scenes
-using MaterialX graphs, cutouts or geometry lights use `render` for both
-passes. Check the transport kernel printed by `--profile` before selecting
+lane and skips camera setup. Both compile out MaterialX evaluation.
+
+Opaque MaterialX scenes with analytic lights and at most four live graph
+values use `render_mtlx` for both passes. The limit counts simultaneous
+values after slot allocation, so a longer program can still qualify.
+Cutouts, geometry lights and larger graphs use the general `render` kernel.
+Check the transport kernel printed by `--profile` before selecting
 an Nsight filter. Compare linear EXRs with a numerical tolerance because
 different kernel builds can round floating-point operations differently.
 

@@ -17,36 +17,36 @@ impl Spill {
         Self { ptr, len }
     }
 }
-pub(super) struct Slots {
-    local: [Value; LOCAL as usize],
+pub(super) struct Slots<const N: usize> {
+    local: [Value; N],
     spill: Spill,
 }
-impl Slots {
+impl<const N: usize> Slots<N> {
     #[inline]
     pub(super) fn new(spill: Spill) -> Self {
         Self {
-            local: [Value([0.; 4]); LOCAL as usize],
+            local: [Value([0.; 4]); N],
             spill,
         }
     }
     #[inline]
     fn write(&mut self, i: u32, value: Value) {
-        if i < LOCAL {
+        if i < N as u32 {
             self.local[i as usize] = value;
-        } else if i - LOCAL < self.spill.len {
+        } else if i - (N as u32) < self.spill.len {
             // SAFETY: checked index into this lane's exclusive scratch range.
             unsafe {
-                *self.spill.ptr.add((i - LOCAL) as usize) = value;
+                *self.spill.ptr.add((i - (N as u32)) as usize) = value;
             }
         }
     }
     #[inline]
     pub(super) fn read(&self, i: u32) -> Value {
-        if i < LOCAL {
+        if i < N as u32 {
             self.local[i as usize]
-        } else if i - LOCAL < self.spill.len {
+        } else if i - (N as u32) < self.spill.len {
             // SAFETY: allocation and lifetime as for write.
-            unsafe { *self.spill.ptr.add((i - LOCAL) as usize) }
+            unsafe { *self.spill.ptr.add((i - (N as u32)) as usize) }
         } else {
             Value([0.; 4])
         }
@@ -208,10 +208,10 @@ impl Maps<'_> {
     }
 
     #[inline(always)]
-    pub(super) fn evaluate(
+    pub(super) fn evaluate<const N: usize>(
         self,
         chart: Chart,
-        slots: &mut Slots,
+        slots: &mut Slots<N>,
         hit: Vec3,
         view: Vec3,
         n: Vec3,
@@ -353,7 +353,13 @@ pub(super) struct Bindings {
 
 impl Bindings {
     #[inline]
-    pub(super) fn apply(self, mut p: Param, slots: &Slots, multiply: bool, n: Vec3) -> Param {
+    pub(super) fn apply<const N: usize>(
+        self,
+        mut p: Param,
+        slots: &Slots<N>,
+        multiply: bool,
+        n: Vec3,
+    ) -> Param {
         if self.color != 0 {
             p.color = slots.read(self.color - 1).rgb();
             if multiply {

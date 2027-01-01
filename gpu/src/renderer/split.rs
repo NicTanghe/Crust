@@ -287,11 +287,23 @@ mod tests {
 
     #[test]
     fn cuda_constant_and_general_kernels_agree() -> Result<()> {
-        use crate::renderer::render_configured;
-        let mut scene = crate::scene::load_full(
-            std::path::Path::new("../samples/cornellbox_guided.usda"),
-            128,
-        )?;
+        compare_transport_kernels("cornellbox_guided", 0)
+    }
+
+    #[test]
+    fn cuda_compact_materialx_and_general_kernels_agree() -> Result<()> {
+        compare_transport_kernels("materialx_filter", 2)?;
+        compare_transport_kernels("materialx_dynamic", crate::renderer::mtlx::COMPACT as u32)
+    }
+
+    fn compare_transport_kernels(name: &str, peak: u32) -> Result<()> {
+        use crate::renderer::{mtlx, render_configured};
+        let path = format!("../samples/{name}.usda");
+        let mut scene = crate::scene::load_full(std::path::Path::new(&path), 128)?;
+        assert_eq!(scene.atlas.peak, peak);
+        assert_eq!(scene.settings.cutouts, 0);
+        assert!(scene.lights.iter().all(|l| l.kind == 0));
+        assert_eq!(scene.atlas.charts.is_empty(), peak == 0);
         let mut s = scene.settings;
         s.width = 35;
         s.height = 21;
@@ -299,9 +311,13 @@ mod tests {
         for split in [1, 4] {
             s.split = split;
             let mut reference = Vec::new();
-            // Reserve a graph slot to force the general path without changing materials.
-            for peak in [1, 0] {
-                scene.atlas.peak = peak;
+            // Inflate only the reported peak to force the same graph through render.
+            for general in [true, false] {
+                scene.atlas.peak = if general {
+                    mtlx::COMPACT as u32 + 1
+                } else {
+                    peak
+                };
                 render_configured(
                     s,
                     &scene.objects,
@@ -314,7 +330,7 @@ mod tests {
                     Default::default(),
                     &Default::default(),
                     |pixels, n, _, _| {
-                        if peak == 1 {
+                        if general {
                             reference.extend_from_slice(pixels);
                         } else {
                             for (i, (p, r)) in pixels.iter().zip(&reference).enumerate() {
@@ -322,7 +338,7 @@ mod tests {
                                     let delta = p.average(n, direct) - r.average(n, direct);
                                     assert!(
                                         delta.length_squared() < 1e-8,
-                                        "split {split} pixel {i}: {delta:?}"
+                                        "{name} split {split} pixel {i}: {delta:?}"
                                     );
                                 }
                             }

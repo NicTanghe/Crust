@@ -218,7 +218,7 @@ impl Maps<'_> {
         let footprint = chart.footprint(outward, t, view, diameter);
         chart.first = edf.first;
         chart.count = edf.count;
-        let mut slots = Slots::new(self.spill);
+        let mut slots = Slots::<{ LOCAL as usize }>::new(self.spill);
         let n = if view.dot(outward) < 0. {
             -outward
         } else {

@@ -51,7 +51,7 @@ def measure(assembler, ptx, arch, cap, output, kernel):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kernel", choices=["render", "render_constant", "resume_constant"], default="render")
+    parser.add_argument("--kernel", choices=["render", "render_mtlx", "render_constant", "resume_constant"], default="render")
     parser.add_argument("--arch", default="sm_86", help="Target architecture (default RTX 3070)")
     parser.add_argument("--caps", nargs="+", type=int, default=[192, 128, 96, 80])
     args = parser.parse_args()

@@ -94,7 +94,7 @@ impl Maps<'_> {
             }
             chart.first = mask.first;
             chart.count = mask.count;
-            let mut slots = Slots::new(self.spill);
+            let mut slots = Slots::<{ LOCAL as usize }>::new(self.spill);
             self.evaluate(chart, &mut slots, hit, view, n, t, u, v, footprint);
             slots.read(mask.slot).0[0]
         };

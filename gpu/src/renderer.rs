@@ -233,7 +233,7 @@ mod kernels {
                     1 + i / pixels,
                 );
                 let mut seed = resume.seed;
-                transport::sample::<true>(
+                transport::sample::<true, 0>(
                     index,
                     s,
                     materials,
@@ -287,7 +287,7 @@ mod kernels {
         partial: DisjointSlice<Pixel>,
         output: DisjointSlice<Sum>,
     ) {
-        trace_jobs::<true>(
+        trace_jobs::<true, 0>(
             thread::index_1d().get() as u32,
             params,
             samples,
@@ -312,6 +312,79 @@ mod kernels {
             partial,
             output,
             Maps::default(),
+        );
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn render_mtlx(
+        params: &[Settings],
+        samples: &[u32],
+        history: &[Stats],
+        materials: &[Material],
+        material_ids: &[u32],
+        blocks: &[Block],
+        nodes: &[Node],
+        sky: &[Vec3],
+        aliases: &[Alias],
+        areas: &[Light],
+        light_nodes: &[LightNode],
+        portals: &[Portal],
+        charts: &[Chart],
+        graph: &[GraphNode],
+        values: &[Param],
+        code: &[Instruction],
+        tiles: &[Tile],
+        texels: &[Value],
+        start: u64,
+        end: u64,
+        workers: u32,
+        base: u32,
+        jobs: u32,
+        resuming: u32,
+        active: &[u32],
+        queue: DisjointSlice<u32>,
+        partial: DisjointSlice<Pixel>,
+        output: DisjointSlice<Sum>,
+    ) {
+        let lane = thread::index_1d().get() as u32;
+        if lane >= workers {
+            return;
+        }
+        trace_jobs::<true, { mtlx::COMPACT }>(
+            lane,
+            params,
+            samples,
+            history,
+            materials,
+            material_ids,
+            blocks,
+            nodes,
+            sky,
+            aliases,
+            areas,
+            light_nodes,
+            portals,
+            start,
+            end,
+            workers,
+            base,
+            jobs,
+            resuming,
+            active,
+            queue,
+            partial,
+            output,
+            Maps {
+                charts,
+                nodes: graph,
+                values,
+                code,
+                tiles,
+                texels,
+                ..Maps::default()
+            },
         );
     }
 
@@ -364,7 +437,7 @@ mod kernels {
             unsafe { mtlx::Spill::new(scratch.as_mut_ptr().add((lane * stride) as usize), stride) }
         };
 
-        trace_jobs::<false>(
+        trace_jobs::<false, { mtlx::LOCAL as usize }>(
             lane,
             params,
             samples,
@@ -404,7 +477,7 @@ mod kernels {
 }
 
 #[inline(always)]
-fn trace_jobs<const CONSTANT: bool>(
+fn trace_jobs<const ANALYTIC: bool, const SLOTS: usize>(
     lane: u32,
     params: &[Settings],
     samples: &[u32],
@@ -473,7 +546,7 @@ fn trace_jobs<const CONSTANT: bool>(
                 direct: Vec3::ZERO,
             }
         } else {
-            transport::integrate::<CONSTANT>(
+            transport::integrate::<ANALYTIC, SLOTS>(
                 index,
                 samples,
                 if !child && s.rr == roulette::VARIANCE {
@@ -664,18 +737,20 @@ fn render_configured(
         palette.len(),
         size_of_val(palette.as_slice()) + size_of_val(ids.as_slice())
     );
-    // The specialized kernels omit graph evaluation and assume every
-    // light is analytic. Keep the general path for all other scenes.
-    let specialize = s.cutouts == 0
+    // Both specializations omit opacity and mesh emitter evaluation.
+    let analytic = s.cutouts == 0 && constant_lights;
+    let compact = analytic && !atlas.charts.is_empty() && atlas.peak <= mtlx::COMPACT as u32;
+    let specialize = analytic
         && atlas.charts.is_empty()
         && atlas.peak == 0
-        && constant_lights
         && palette.iter().all(|m| m.kind < mtlx::GRAPH);
     if profile.enabled() {
         println!(
             "Transport kernel | {}",
             if specialize {
                 "render_constant"
+            } else if compact {
+                "render_mtlx"
             } else {
                 "render"
             }
@@ -780,6 +855,14 @@ fn render_configured(
             let chunk = jobs.min(tile);
             let primary = module.prepare_render(grid(chunk.min(workers)))?;
             let secondary = module.prepare_render(grid((chunk * s.split).min(workers)))?;
+            let mtlx = if compact {
+                Some((
+                    module.prepare_render_mtlx(grid(chunk))?,
+                    module.prepare_render_mtlx(grid(chunk * s.split))?,
+                ))
+            } else {
+                None
+            };
             let constant = if specialize {
                 Some((
                     module.prepare_render_constant(grid(chunk))?,
@@ -848,6 +931,41 @@ fn render_configured(
                                 workers,
                                 base,
                                 jobs,
+                                active,
+                                &mut queue,
+                                partial,
+                                out,
+                            )?;
+                            return Ok(());
+                        }
+                        if let Some((primary, secondary)) = &mtlx {
+                            module.render_mtlx(
+                                &stream,
+                                if child { secondary } else { primary },
+                                &params,
+                                &samples,
+                                history,
+                                &attributes,
+                                &material_ids,
+                                &blocks,
+                                &nodes,
+                                &environment,
+                                &aliases,
+                                &areas,
+                                &light_nodes,
+                                &portals,
+                                &charts,
+                                &graph,
+                                &values,
+                                &code,
+                                &tiles,
+                                &texels,
+                                start,
+                                end,
+                                workers,
+                                base,
+                                jobs,
+                                child as u32,
                                 active,
                                 &mut queue,
                                 partial,

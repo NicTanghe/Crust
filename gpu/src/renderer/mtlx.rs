@@ -18,6 +18,7 @@ mod program;
 use program::{Bindings, Slots};
 pub(crate) use program::{Instruction, Tile, Value};
 pub(super) use program::{LOCAL, Spill};
+pub(super) const COMPACT: usize = 4;
 
 pub(crate) const GRAPH: u32 = 16;
 const MIX: u32 = 10;
@@ -195,7 +196,7 @@ fn mapped(n: Vec3, t: Vec3, local: Vec3, view: Vec3) -> Vec3 {
 
 impl Maps<'_> {
     #[inline(always)]
-    pub(super) fn scatter(
+    pub(super) fn scatter<const N: usize>(
         self,
         material: &mut Material,
         hit: Vec3,
@@ -211,12 +212,12 @@ impl Maps<'_> {
         let chart = self.charts[(material.kind - GRAPH) as usize];
         let geom = *n;
         let (u, v, t) = chart.coordinates(hit, if exiting { -geom } else { geom });
-        let mut slots = Slots::new(self.spill);
+        let mut slots = Slots::<N>::new(self.spill);
         let footprint = chart.footprint(if exiting { -geom } else { geom }, t, view, diameter);
         self.evaluate(chart, &mut slots, hit, view, geom, t, u, v, footprint);
         let mut id = chart.root;
         let mut coat = 0.;
-        let read = |node: Node, slots: &Slots| {
+        let read = |node: Node, slots: &Slots<N>| {
             let mut p = chart.read(self.values, node.offset, u, v);
             if chart.count > 0 {
                 p = node.bindings.apply(p, slots, node.kind == MULTIPLY, geom);
