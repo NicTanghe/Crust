@@ -61,6 +61,21 @@ fn sign(pair: u32) -> f64 {
 }
 
 impl Stats {
+    // Bounded boost from the squared coefficient of variation. Use only
+    // history from complete camera samples, including all split children.
+    #[inline]
+    pub(super) fn survival_boost(&self) -> f32 {
+        if self.spp < 8 {
+            return 1.;
+        }
+        let energy = self.r * self.r + self.g * self.g + self.b * self.b;
+        if energy <= 0. {
+            return 1.;
+        }
+        let relative = self.rgb_m2 / ((self.spp - 1) as f64 * energy);
+        1. + relative.max(0.).min(1.) as f32
+    }
+
     #[inline]
     pub fn record(&mut self, r: f64, g: f64, b: f64) {
         self.spp += 1;

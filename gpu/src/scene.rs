@@ -204,6 +204,8 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
         },
         settings: Settings {
             sampling: crate::renderer::MIS,
+            rr: crate::renderer::roulette::default_mode(depth),
+            rr_depth: crate::renderer::roulette::DEFAULT_DEPTH,
             sampler: match scene.settings.sampler() {
                 crust_core::SamplerKind::Sobol => crate::renderer::sampler::SOBOL,
                 crust_core::SamplerKind::SobolBn => crate::renderer::sampler::BLUE,

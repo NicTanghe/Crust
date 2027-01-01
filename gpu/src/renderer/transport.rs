@@ -13,6 +13,8 @@ use crate::{ray::Ray, vec3::Vec3};
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Settings {
     pub sampling: u32,
+    pub rr: u32,
+    pub rr_depth: u32,
     pub sampler: u32,
     pub frame: u32,
     pub split: u32,
@@ -418,6 +420,7 @@ fn sample(
     sky: Sky<'_>,
     lights: Lights,
     seq: Sequence,
+    survival_boost: f32,
     seed: &mut u32,
     resume: Pending,
     branches: Branches,
@@ -456,11 +459,26 @@ fn sample(
     } else {
         resume.weight
     };
+    // Carry a single probability scale across the queue. Split children
+    // inherit the same pixel history and all prior eta corrections.
+    let mut rr_scale = if resume.depth == 0 {
+        survival_boost
+    } else {
+        resume.rr_scale
+    };
     let mut previous_pdf = resume.density;
     let mut compete = resume.density >= 0.;
     let mut previous_side = resume.side;
     let dome = s.sky_width > 0;
     for depth in resume.depth..=s.depth {
+        // Test a continuation exactly once, including a resumed split ray.
+        // Leave the two MIS densities unchanged: survivors already carry 1/p.
+        if s.rr != super::roulette::OFF
+            && depth >= s.rr_depth
+            && !super::roulette::survive(&mut weight, rr_scale, seed)
+        {
+            break;
+        }
         let mut normal = Vec3::ZERO;
         let visibility = Visibility {
             world,
@@ -712,6 +730,8 @@ fn sample(
                             diameter,
                             side: geom,
                             density,
+                            // Undo branch averaging for survival probability only.
+                            rr_scale: rr_scale * n as f32,
                         },
                     );
                 }
@@ -728,6 +748,7 @@ fn sample(
         } else {
             0.
         };
+        rr_scale = super::roulette::transmitted_scale(rr_scale, eta, normal.dot(bounce));
         weight = next;
         previous_side = if geom.dot(bounce) >= 0. { geom } else { -geom };
         let origin = if geom.dot(bounce) >= 0. {
@@ -760,6 +781,7 @@ pub(super) struct Sum {
 pub(super) fn integrate(
     i: u32,
     samples: &[u32],
+    survival_boost: f32,
     branch: u32,
     s: Settings,
     materials: &[Material],
@@ -795,6 +817,7 @@ pub(super) fn integrate(
             sky,
             lights,
             Sequence::new(samples, i % s.width, i / s.width, s.frame, k, branch),
+            survival_boost,
             &mut seed,
             resume,
             branches,

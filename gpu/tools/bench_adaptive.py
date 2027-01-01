@@ -23,6 +23,8 @@ def main():
     compare = parser.add_mutually_exclusive_group()
     compare.add_argument("--previous", type=Path)
     compare.add_argument("--samplers", action="store_true", help="compare fixed PCG, Sobol and blue-noise Sobol")
+    compare.add_argument("--roulette", action="store_true", help="compare roulette policies with blue-noise Sobol")
+    parser.add_argument("--rr-depth", type=int, default=8)
     parser.add_argument("--reference", type=Path, help="existing high-sample PNG for this scene")
     parser.add_argument("--spp", type=int, default=512)
     parser.add_argument("--split", type=int, default=4)
@@ -32,10 +34,14 @@ def main():
     args = parser.parse_args()
     binary = Path("target/release/crust-gpu")
     folder = Path("target/bench-samplers" if args.samplers else "target/bench-adaptive")
+    if args.roulette:
+        folder = Path("target/bench-roulette")
     folder.mkdir(exist_ok=True)
     modes = {"fixed": binary, "adaptive": binary}
     if args.samplers:
         modes = {name: binary for name in ("pcg", "sobol", "sobolBn")}
+    if args.roulette:
+        modes = {name: binary for name in ("off", "throughput", "variance")}
     if args.previous:
         modes["previous"] = args.previous
     timings = {name: [] for name in modes}
@@ -43,7 +49,10 @@ def main():
     def render(name, spp):
         cmd = [modes.get(name, binary), "-i", args.scene, "--split", str(args.split),
                "--spp", str(spp), "-o", folder / f"{name}.png"]
-        if args.samplers:
+        if args.roulette:
+            cmd += ["--sampler", "sobolBn", "--rr", "off" if name == "reference" else name,
+                    "--rr-depth", str(args.rr_depth)]
+        elif args.samplers:
             cmd += ["--sampler", "pcg" if name == "reference" else name]
         elif name not in ("fixed", "reference"):
             cmd += ["--min-spp", str(args.min_spp), "--threshold", str(args.threshold)]

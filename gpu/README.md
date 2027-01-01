@@ -17,6 +17,7 @@ mode selection until the RGB renderer is working.
 | EON rough diffuse and CLTC sampling | Implemented |
 | Direct lighting MIS | Power heuristic for area lights, lat-long HDRIs, portals and BSDF samples |
 | Sample sequences | OpenQMC Owen-scrambled Sobol, blue-noise Sobol and PCG |
+| [Russian roulette](https://github.com/NicTanghe/Crust/issues/5) | Throughput for max depth 9+, optional variance guidance. Firefly clamping remains separate. |
 | [Adaptive sampling](https://github.com/NicTanghe/Crust/issues/2) | GPU Welford variance and warp votes with CPU tile compaction |
 | [Indirect ray splitting](https://github.com/NicTanghe/Crust/issues/3) | Optional early diffuse split with rotated samples and a bounded CUDA queue. |
 | [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and USD DomeLight portal relationships. |
@@ -422,6 +423,72 @@ HDRI alias selection still use PCG. The two renderers can use different
 dimensions for transport. Blue noise changes the spatial distribution of
 error and may help at low sample counts. It does not filter the image.
 
+## Russian roulette
+
+[Russian roulette](src/renderer/roulette.rs) defaults to off when USD
+`crust:maxDepth` is 8 or less. At 9 or more, throughput roulette starts
+after eight scattering events. An explicit `--rr` overrides the automatic
+mode. Setting `--rr-depth` alone selects throughput roulette at the requested
+depth (1–32), even for short paths. The USD maximum depth still
+caps every path. Roulette preserves the expected contribution of the
+depth-limited estimator by dividing surviving weights by their probability.
+Individual renders can be noisier.
+
+```bash
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --sampler sobolBn --split 4 --preview
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --rr off --spp 256 -o target/off.png
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --rr variance --rr-depth 4 --adaptive --preview
+```
+
+- `--rr throughput` uses the largest RGB component of the path weight.
+  Paths at or above 1/8 survive. Below that, survival is eight times the
+  corrected weight with a 5% floor. This conservative rule limits added noise.
+- `--rr variance` also uses the previous complete camera samples. After
+  eight samples, the ratio of summed channel variances to squared mean RGB
+  length can raise the survival probability by up to a factor of two, capped
+  at one. This uses the same Welford buffers as adaptive sampling. Without
+  `--adaptive` it still tracks history but never retires tiles.
+- `--rr off` disables the survival test. Other material and depth limits
+  still apply.
+
+The survival decision compensates for refraction and branch averaging.
+Each split ray gets a separate draw. The current hit's explicit lighting
+is already accumulated before testing the next ray. No firefly clamping
+is applied. The EON mixture and light MIS densities stay unchanged.
+
+### Full roulette sweep
+
+From `gpu/`, run the [issue #7](https://github.com/NicTanghe/Crust/issues/7)
+Cornell batch with Python 3.10+, FFmpeg and CUDA Oxide available.
+
+```bash
+python3 tools/bench_roulette.py
+```
+
+The script builds the renderer, then compares off, throughput and variance
+at maximum depths 8, 9, 10, 11, 12, 16, 24 and 32 with roulette start depths
+3, 5, 6, 8 and 10. Defaults are 128×128, 256 SPP, four split rays and five
+timed runs per setting after warmup. Override with `--size`, `--spp`,
+`--split` and `--runs`. Each maximum depth gets its own 4096-SPP reference
+using PCG on frame 17 of the static fixture with roulette off.
+
+The terminal and Markdown tables highlight the lowest median time and
+lowest display RGB error separately. Each run creates a new directory under
+`target/rr-sweep-*/` with scene copies, PNGs, `runs.csv` and `report.md`.
+The CSV updates after each timed render and the report after each complete
+combination. To resume, substitute the directory printed by your run below.
+
+```bash
+python3 tools/bench_roulette.py --resume target/rr-sweep-XXXXXXXX --dry-run
+python3 tools/bench_roulette.py --resume target/rr-sweep-XXXXXXXX
+```
+
+Resume recovers the dimensions, SPP, split and run count from the report,
+skips timings already in the CSV and reuses valid reference PNGs. Keep the
+same release executable and scene for comparable results. Older sweeps only
+saved complete combinations, so an interrupted combination restarts.
+The script leaves renderer defaults unchanged.
+
 ## Adaptive sampling
 
 ```bash
@@ -469,6 +536,20 @@ sed 's/(512, 512)/(128, 128)/' ../samples/cornellbox_guided.usda > target/grain-
 python3 tools/bench_adaptive.py target/grain-check.usda --spp 512 --split 4
 python3 tools/bench_adaptive.py ../samples/cornellbox_guided.usda --spp 64 --min-spp 8 --threshold 0.01 --split 4 --timing-only
 ```
+
+Use `--roulette` to compare off, throughput and variance with blue-noise
+Sobol at fixed SPP. The automatic reference for this comparison uses
+roulette off. Use `--rr-depth` to vary the first eligible bounce.
+To measure where the extra work of roulette pays off, compare a short
+path limit with a deeper copy of the same static fixture.
+
+```bash
+sed 's/crust:maxDepth = 8/crust:maxDepth = 24/' target/grain-check.usda > target/grain-deep.usda
+for scene in target/grain-check.usda target/grain-deep.usda; do
+    python3 tools/bench_adaptive.py "$scene" --roulette --split 4 --spp 256
+done
+```
+
 
 Use `--samplers` to benchmark PCG, Sobol and blue-noise Sobol at fixed
 SPP instead. Use `--reference path/to/image.png` to reuse a reference PNG

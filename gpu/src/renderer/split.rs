@@ -21,6 +21,7 @@ pub(crate) struct Pending {
     pub side: Vec3,
     // Negative when there was no competing direct light sample.
     pub density: f32,
+    pub rr_scale: f32,
 }
 
 impl Pending {
@@ -33,10 +34,11 @@ impl Pending {
         diameter: 0.,
         side: Vec3::ZERO,
         density: -1.,
+        rr_scale: 1.,
     };
 }
 
-const _: () = assert!(size_of::<Pending>() == 64);
+const _: () = assert!(size_of::<Pending>() == 68);
 
 #[derive(Clone, Copy)]
 pub(super) struct Branches {

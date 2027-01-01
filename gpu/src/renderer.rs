@@ -23,6 +23,7 @@ pub(crate) mod mtlx;
 pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
+pub(crate) mod roulette;
 pub(crate) mod sampler;
 mod split;
 mod transport;
@@ -180,6 +181,7 @@ mod kernels {
     pub fn render(
         params: &[Settings],
         samples: &[u32],
+        history: &[Stats],
         materials: &[Material],
         material_ids: &[u32],
         blocks: &[Block],
@@ -264,6 +266,11 @@ mod kernels {
                 transport::integrate(
                     index,
                     samples,
+                    if !child && s.rr == roulette::VARIANCE {
+                        history[index as usize].survival_boost()
+                    } else {
+                        1.
+                    },
                     branch,
                     s,
                     materials,
@@ -468,8 +475,9 @@ fn render_configured(
     let overflow = atlas.peak.saturating_sub(mtlx::LOCAL);
     // Keep both the continuation queue and MaterialX scratch bounded.
     let adaptive = policy.threshold > 0.;
+    let track = adaptive || s.rr == roulette::VARIANCE;
     let branches = if s.split > 1 { s.split } else { 0 };
-    let tile = if adaptive {
+    let tile = if track {
         let bytes =
             size_of::<Pixel>() + branches as usize * (size_of::<Pixel>() + size_of::<Pending>());
         (adaptive::tile_count(s.width, s.height) * 4)
@@ -477,13 +485,12 @@ fn render_configured(
     } else {
         split::tile_size(count, s.split)
     };
-    let mut stats =
-        DeviceBuffer::<Stats>::zeroed(&stream, if adaptive { count as usize } else { 0 })?;
+    let mut stats = DeviceBuffer::<Stats>::zeroed(&stream, if track { count as usize } else { 0 })?;
     let capacity = tile * s.split;
     let entries = if s.split > 1 { capacity as usize } else { 0 };
     let mut queue = DeviceBuffer::<Pending>::zeroed(&stream, entries)?;
     let mut partial =
-        DeviceBuffer::<Pixel>::zeroed(&stream, entries + if adaptive { tile as usize } else { 0 })?;
+        DeviceBuffer::<Pixel>::zeroed(&stream, entries + if track { tile as usize } else { 0 })?;
     if entries > 0 {
         println!(
             "Indirect splitting | {} branches | {} queued rays | {} bytes",
@@ -506,7 +513,7 @@ fn render_configured(
         policy,
         frame,
         |start, end, out, active, flags| {
-            let jobs = if adaptive {
+            let jobs = if track {
                 active.len() as u32 * 4
             } else {
                 count
@@ -521,6 +528,7 @@ fn render_configured(
                               base: u32,
                               jobs: u32,
                               child: bool,
+                              history: &DeviceBuffer<Stats>,
                               partial: &mut DeviceBuffer<Pixel>,
                               out: &mut DeviceBuffer<Sum>|
              -> Result<()> {
@@ -529,6 +537,7 @@ fn render_configured(
                     if child { &secondary } else { &primary },
                     &params,
                     &samples,
+                    history,
                     &attributes,
                     &material_ids,
                     &blocks,
@@ -560,13 +569,22 @@ fn render_configured(
                 )?;
                 Ok(())
             };
-            if !adaptive && s.split == 1 {
-                return launch(start, end, 0, count, false, &mut partial, out);
+            if !track && s.split == 1 {
+                return launch(start, end, 0, count, false, &stats, &mut partial, out);
             }
             for sample in start..end {
                 for base in (0..jobs).step_by(tile as usize) {
                     let pixels = tile.min(jobs - base);
-                    launch(sample, sample + 1, base, pixels, false, &mut partial, out)?;
+                    launch(
+                        sample,
+                        sample + 1,
+                        base,
+                        pixels,
+                        false,
+                        &stats,
+                        &mut partial,
+                        out,
+                    )?;
                     if branches > 0 {
                         launch(
                             sample,
@@ -574,11 +592,12 @@ fn render_configured(
                             base,
                             pixels * s.split,
                             true,
+                            &stats,
                             &mut partial,
                             out,
                         )?;
                     }
-                    if adaptive {
+                    if track {
                         module.adaptive_merge(
                             &stream,
                             &update,
@@ -589,7 +608,7 @@ fn render_configured(
                             branches,
                             s.width,
                             s.height,
-                            (sample + 1 == end && end >= policy.min as u64) as u32,
+                            (adaptive && sample + 1 == end && end >= policy.min as u64) as u32,
                             policy.threshold,
                             out,
                             &mut stats,
@@ -623,14 +642,15 @@ fn progressive(
     let mut out = DeviceBuffer::<Sum>::zeroed(stream, count as usize)?;
     let mut host = vec![Sum::default(); count as usize];
     let adaptive = policy.threshold > 0.;
-    let tiles = if adaptive {
+    let track = adaptive || s.rr == roulette::VARIANCE;
+    let tiles = if track {
         adaptive::tile_count(s.width, s.height)
     } else {
         0
     };
     let mut ids: Vec<_> = (0..tiles).collect();
-    let mut counts = vec![0u64; ids.len()];
-    let mut passed_at = vec![0u64; ids.len()];
+    let mut counts = vec![0u64; if adaptive { ids.len() } else { 0 }];
+    let mut passed_at = vec![0u64; counts.len()];
     let mut active = DeviceBuffer::from_host(stream, &ids)?;
     let mut flags = DeviceBuffer::<u32>::zeroed(stream, ids.len().div_ceil(8))?;
     let mut start = 0u64;
@@ -646,8 +666,10 @@ fn progressive(
         }
         launch(start, end, &mut out, &active, &mut flags)?;
         start = end;
-        for &id in &ids {
-            counts[id as usize] = end;
+        if adaptive {
+            for &id in &ids {
+                counts[id as usize] = end;
+            }
         }
         if adaptive && end >= floor {
             let votes = flags.to_host_vec(stream)?;
@@ -686,6 +708,8 @@ pub fn run(
     output: Option<&str>,
     spp: Option<u32>,
     options: adaptive::Options,
+    rr: Option<u32>,
+    rr_depth: Option<u32>,
     builder: Builder,
     bounded: bool,
     sampler_override: Option<u32>,
@@ -704,6 +728,25 @@ pub fn run(
         lights: areas,
         portals: mut windows,
     } = super::scene::load_full(path, bake_size)?;
+    if let Some(depth) = rr_depth {
+        s.rr_depth = depth;
+        s.rr = roulette::THROUGHPUT;
+    }
+    if let Some(mode) = rr {
+        s.rr = mode;
+    }
+    match s.rr {
+        roulette::OFF => println!("Russian roulette | off"),
+        mode => println!(
+            "Russian roulette | {} | after {} bounces",
+            if mode == roulette::VARIANCE {
+                "variance"
+            } else {
+                "throughput"
+            },
+            s.rr_depth
+        ),
+    }
     let policy = options.resolve(defaults)?;
     if policy.threshold > 0. {
         println!(
