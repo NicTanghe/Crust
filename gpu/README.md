@@ -131,6 +131,26 @@ counter access. The built-in event profiler needs no counter permissions.
   target/release/crust-gpu -i ../samples/rectlight.usda --spp 4
 ```
 
+### Register pressure sweep
+
+Run from `gpu/` with the CUDA Toolkit installed. The default target is the
+RTX 3070 (`sm_86`). After `cargo oxide test`, touch the binary source to make
+Cargo regenerate release PTX even when the release executable is up to date.
+
+```bash
+touch src/main.rs
+cargo oxide build
+python3 tools/bench_registers.py --arch sm_86 --caps 192 128 96 80
+```
+
+The script assembles the default kernel and temporary copies with a register
+limit on `render`. It checks the allocated count and prints a Markdown table.
+Stack bytes refer to the entry point. Spill bytes sum the static compiler
+reports for the entry and its device functions. These counts do not measure
+runtime traffic or predict elapsed time. The executable stays unchanged.
+Benchmark a compiled candidate against the baseline and compare linear EXR
+pixels before adopting a limit.
+
 ## MaterialX and render passes
 
 ```bash
