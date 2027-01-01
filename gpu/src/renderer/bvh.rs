@@ -27,6 +27,8 @@ pub(crate) struct Node {
 pub(crate) struct Block {
     base: u32,
     count: u32,
+    // One word per corner, one four-bit vertex index per triangle.
+    // Traversal can load all three words once before the triangle loop.
     indices: [u32; 3],
     vertices: [Vec3; 9],
 }
@@ -47,8 +49,14 @@ impl Block {
         self.count & 15
     }
     #[inline]
-    fn index(&self, n: u32) -> usize {
-        ((self.indices[(n / 8) as usize] >> ((n % 8) * 4)) & 15) as usize
+    fn triangle(&self, indices: [u32; 3], triangle: u32) -> [Vec3; 3] {
+        let shift = triangle * 4;
+        let a = ((indices[0] >> shift) & 15) as usize;
+        let b = ((indices[1] >> shift) & 15) as usize;
+        let c = ((indices[2] >> shift) & 15) as usize;
+        // Check all three local indices together before fetching vertices.
+        assert!((a < 9) & (b < 9) & (c < 9));
+        [self.vertices[a], self.vertices[b], self.vertices[c]]
     }
     #[inline]
     fn push(&mut self, s: Surface) -> bool {
@@ -88,8 +96,7 @@ impl Block {
                 self.vertices[j as usize] = p;
                 size += 1;
             }
-            let n = self.len() * 3 + k;
-            self.indices[(n / 8) as usize] |= j << ((n % 8) * 4);
+            self.indices[k] |= j << (self.len() * 4);
         }
         self.count = (size << 4) + (self.len() + 1);
         true

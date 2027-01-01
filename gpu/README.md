@@ -818,7 +818,10 @@ SIMD packet leaves and can duplicate primitive references during spatial splits.
 
 The [block layout](src/renderer/bvh.rs) uses 64-byte nodes with quantized
 boxes and 128-byte leaves holding up to eight triangles sharing up to nine
-vertices. Crust stores an analytic sphere in its own leaf. Albedo is stored
+vertices. Each of the three triangle corners has one 32-bit word containing
+eight four-bit vertex indices. The traversal loop uses the same shift for
+all three corners of a triangle and reuses the words across the leaf.
+Crust stores an analytic sphere in its own leaf. Albedo is stored
 separately. The reported byte count covers nodes and primitive blocks only.
 
 The [CUDA traversal](src/renderer/bvh/trace.rs) tests each original box

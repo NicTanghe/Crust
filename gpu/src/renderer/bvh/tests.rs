@@ -19,13 +19,36 @@ fn tri(x: f32, y: f32, z: f32) -> Surface {
 }
 
 #[test]
+fn packed_corners_survive_a_full_leaf() {
+    let point = |i: usize| Vec3::new(i as f32, (i * i) as f32, -1.);
+    let mut block = Block::EMPTY;
+    for i in 0..8 {
+        assert!(block.push(Surface {
+            a: point(i),
+            b: point(i + 1),
+            c: point((i + 2) % 9),
+            ..tri(0., 0., 0.)
+        }));
+    }
+    // Check after all writes so overwrites of earlier triangles are visible.
+    for i in 0..8 {
+        for corner in 0..3 {
+            assert_eq!(
+                block.triangle(block.indices, i as u32)[corner],
+                point((i + corner) % 9)
+            );
+        }
+    }
+}
+
+#[test]
 fn local_index_capacity_and_sphere_isolation() {
     let mut block = Block::EMPTY;
     for i in 0..8 {
         let mut s = tri(0., 0., 0.);
         s.c = Vec3::new(0., (i % 7 + 1) as f32, 0.);
         assert!(block.push(s));
-        assert_eq!(block.vertices[block.index(i * 3 + 2)], s.c);
+        assert_eq!(block.triangle(block.indices, i), [s.a, s.b, s.c]);
     }
     assert_eq!(block.count >> 4, 9);
     assert!(!block.push(tri(0., 0., 0.)));

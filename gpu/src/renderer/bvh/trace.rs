@@ -91,10 +91,11 @@ fn intersect(
         return u32::MAX;
     }
     let mut hit = u32::MAX;
+    let indices = block.indices;
     for i in 0..block.len() {
-        let a = block.vertices[block.index(3 * i)];
-        let ab = block.vertices[block.index(3 * i + 1)] - a;
-        let ac = block.vertices[block.index(3 * i + 2)] - a;
+        let [a, b, c] = block.triangle(indices, i);
+        let ab = b - a;
+        let ac = c - a;
         let t = ray.triangle_distance(a, ab, ac);
         if t >= ray.t_min
             && t < ray.t_max
