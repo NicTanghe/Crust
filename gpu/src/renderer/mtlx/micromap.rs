@@ -39,9 +39,10 @@ fn image_bounds(atlas: &Atlas, op: Instruction, u: Range, v: Range) -> Option<Bo
     if op.aux != 0 || op.data.0 != [1., 1., 0., 0.] {
         return None;
     }
-    let tile = atlas.tiles[op.args[1] as usize..op.args[2] as usize]
-        .iter()
-        .find(|t| t.number == 0 || t.number == 1001)?;
+    let id = (op.args[1] as usize..op.args[2] as usize)
+        .find(|&i| matches!(atlas.tiles[i].number, 0 | 1001))?;
+    let tile = &atlas.tiles[id];
+    let native = atlas.native.get(&id);
     let axis = |p: Range, n: u32| {
         let lo = (p.0 * n as f32 - 0.5).floor() as i32;
         let hi = (p.1 * n as f32 - 0.5).floor() as i32 + 1;
@@ -52,7 +53,15 @@ fn image_bounds(atlas: &Atlas, op: Instruction, u: Range, v: Range) -> Option<Bo
     let mut result = [Range(f32::INFINITY, f32::NEG_INFINITY); 4];
     for y in rows {
         for x in cols.clone() {
-            let rgba = atlas.texels[(tile.offset + y * tile.width + x) as usize].0;
+            let rgba = if let Some(texture) = native {
+                texture.eval(
+                    (x as f32 + 0.5) / tile.width as f32,
+                    (y as f32 + 0.5) / tile.height as f32,
+                    0.,
+                )
+            } else {
+                atlas.texels[(tile.offset + y * tile.width + x) as usize].0
+            };
             for (r, value) in result.iter_mut().zip(rgba) {
                 if !value.is_finite() {
                     return None;

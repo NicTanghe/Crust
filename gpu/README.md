@@ -367,8 +367,36 @@ cargo oxide run -- -i ../samples/materialx_filter.usda --aov albedo --spp 1 -o f
 CRUST_TEX_MIP=0 cargo oxide run -- -i ../samples/materialx_filter.usda --aov albedo --spp 1 -o bilinear.png
 ```
 
-At scene upload a [CUDA kernel](src/renderer/mtlx/filter.rs) builds a
-linear RGBA mip pyramid down to 1×1 for each native image tile. Each level
+For production MaterialX textures, use **tiled, mipmapped OpenEXR or
+`.tx`**. Reference the file directly, for example `base.tx` or
+`base.<UDIM>.tx`. With the default `CRUST_TEX_STREAM=1`, Crust identifies
+TIFF and OpenEXR containers by their file signatures and reads each
+compatible UDIM pyramid in batches. The GPU uses the authored levels, so
+the file's reduction filter affects the result. Set the image colour space
+to match the stored data. Use raw for masks and normals.
+
+The streaming cache stores 8-bit TIFF samples as bytes. Wider TIFF samples
+and OpenEXR samples pass through half precision before upload to RGBA32F.
+For full FLOAT input precision, use an `.exr` with `CRUST_TEX_STREAM=0`
+to preload level zero and let CUDA generate the mipmaps. Keep streaming
+enabled for `.tx`. Reading the pyramid requires no OIIO metadata. The
+GPU importer does not use OIIO hashes or constant-colour tags for shortcuts.
+
+The GPU layout halves each axis, rounding up to the next integer and stopping
+at 1×1. Incomplete chains, incompatible dimensions and inputs requiring a
+transfer curve fall back to CUDA mip generation. `CRUST_TEX_MIP=0` skips
+all lower levels. In the JSON profile, `texture_base_read` and
+`texture_mip_read` time the CPU reads and conversion into upload buffers.
+The `mipmap` kernel measures only GPU-generated reductions.
+
+Large preloaded power-of-two tiles (at least 16,384 texels) with supported byte or
+float layouts upload in row batches. CUDA expands them into linear RGBA32F.
+Other layouts, including byte maps needing a gamut matrix, use CPU sampling.
+Filtered CPU bakes build their CPU mipmaps on first use. See the
+[texture import measurements](reports/texture-import.md).
+
+For tiles without usable embedded levels, a [CUDA kernel](src/renderer/mtlx/filter.rs)
+builds a linear RGBA mip pyramid down to 1×1. Each generated level
 uses area-weighted box filtering, including odd and single-pixel axes.
 The GPU importer preserves native texture sizes by default. To limit the
 preloaded tile edge for a render, set `CRUST_TEX_MAX` explicitly. For example,
@@ -378,11 +406,13 @@ The CPU renderer retains its own default.
 After allocating geometry and path queues, Crust checks free memory on the
 current CUDA device. It reserves the accumulation buffer and tile lists,
 then leaves 2% of the remainder for the driver and desktop. The MaterialX
-budget covers texture data, mipmaps, tile descriptors and baked parameters.
+budget covers texture data, mipmaps, upload scratch space, tile descriptors
+and baked parameters.
 Five 4096×4096 RGBA32F tiles with mipmaps need about 1.67 GiB. If the scene
 exceeds the budget, the error shows required and available memory. Lower
-`CRUST_TEX_MAX` for images or `--bake-size` for the UV fallback. Textures
-must also fit in host RAM during import. On-demand GPU streaming is pending.
+`CRUST_TEX_MAX` for images or `--bake-size` for the UV fallback. Preloaded textures
+must also fit in host RAM during import. The complete atlas remains resident
+in VRAM during rendering. On-demand GPU streaming is pending.
 
 A ray cone grows from the camera pixel and widens with surface roughness
 and diffuse bounces. The renderer projects it onto triangle or sphere UVs.

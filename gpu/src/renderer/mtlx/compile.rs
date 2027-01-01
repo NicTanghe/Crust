@@ -51,7 +51,7 @@ fn uv_scale(p: &Program, slot: u32) -> Option<[f32; 2]> {
 }
 
 impl Atlas {
-    fn upload_image(&mut self, tex: &TextureRef) -> Result<(u32, u32)> {
+    pub(super) fn upload_image(&mut self, tex: &TextureRef) -> Result<(u32, u32)> {
         let key = Arc::as_ptr(&tex.0) as *const () as usize;
         if let Some(&range) = self.images.get(&key) {
             return Ok(range);
@@ -59,19 +59,36 @@ impl Atlas {
         let start = self.tiles.len() as u32;
         for (number, width, height) in tex.0.image_tiles() {
             let count = width.checked_mul(height).ok_or("Texture size overflow")?;
-            if count == 0 || count > u32::MAX as usize - self.texels.len() {
+            if count == 0 || count > u32::MAX as usize - self.texel_count() {
                 return Err("Invalid tile size or texture atlas exceeds 32-bit texel offsets. Set CRUST_TEX_MAX to a smaller edge".into());
             }
-            let tile = number.saturating_sub(1001);
-            let offset = self.texels.len() as u32;
-            self.texels.try_reserve(count)?;
-            for y in 0..height {
-                let v = (tile / 10) as f32 + (y as f32 + 0.5) / height as f32;
-                for x in 0..width {
-                    let u = (tile % 10) as f32 + (x as f32 + 0.5) / width as f32;
-                    self.texels.push(Value(tex.eval(u, v, 0.)));
+            // On power-of-two grids the point samples land exactly at
+            // texel centres. Preserve the sampler for rounded UVs, streamed
+            // sources, colour matrices and small images below launch cost.
+            let from_file = tex.0.mip_size(number, 0) == Some((width, height));
+            let offset = if from_file
+                || (count >= 16_384
+                    && width.is_power_of_two()
+                    && height.is_power_of_two()
+                    && tex.0.image_pixels(number).is_some())
+            {
+                let offset = self.native_count as u32;
+                self.native_count += count;
+                self.native.insert(self.tiles.len(), tex.clone());
+                offset
+            } else {
+                let tile = number.saturating_sub(1001);
+                let offset = self.texels.len() as u32;
+                self.texels.try_reserve(count)?;
+                for y in 0..height {
+                    let v = (tile / 10) as f32 + (y as f32 + 0.5) / height as f32;
+                    for x in 0..width {
+                        let u = (tile % 10) as f32 + (x as f32 + 0.5) / width as f32;
+                        self.texels.push(Value(tex.eval(u, v, 0.)));
+                    }
                 }
-            }
+                offset
+            };
             self.tiles.push(Tile {
                 number,
                 next: 0,

@@ -75,7 +75,7 @@ pub use hair::{
 pub use library::{DefInput, DefOutput, ImplOutput, Implementation, Library, NodeDef};
 pub use parse::{Doc, Input, MtlxError, Node, Source};
 pub use surface::{GLTF_PBR, InputDef, OPEN_PBR_SURFACE, STANDARD_SURFACE, USD_PREVIEW_SURFACE};
-pub use texture::{Texture, TextureRef};
+pub use texture::{ImagePixels, Texture, TextureRef};
 pub use value::{Val, arity_of, parse_literal};
 pub use values::{ValueGraph, compile_value_graph};
 

@@ -166,6 +166,16 @@ impl StreamingTexture {
         })
     }
 
+    fn upload_chart(&self, number: u32, level: usize) -> Option<&Chart> {
+        // Curved inputs need linear-light reductions after transfer decoding.
+        if level > 0 && self.space.has_curve() {
+            return None;
+        }
+        self.charts
+            .iter()
+            .find(|c| (if self.tiled { c.number } else { 0 }) == number)
+    }
+
     /// Level-0 size of the representative chart, for the load report.
     pub fn size(&self) -> (usize, usize) {
         let l = self.charts[0].file.level(0);
@@ -403,6 +413,78 @@ impl Texture2D for StreamingTexture {
             .collect()
     }
 
+    fn mip_size(&self, number: u32, level: usize) -> Option<(usize, usize)> {
+        let li = self.upload_chart(number, level)?.file.levels().get(level)?;
+        Some((li.width, li.height))
+    }
+
+    fn read_mip_rows(
+        &self,
+        number: u32,
+        level: usize,
+        first: usize,
+        out: &mut [[f32; 4]],
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let chart = self
+            .upload_chart(number, level)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let li = chart
+            .file
+            .levels()
+            .get(level)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let rows = out.len() / li.width;
+        if !out.len().is_multiple_of(li.width) || first > li.height || rows > li.height - first {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let edge = chart.file.tile_edge();
+        let end = li.height - first;
+        let start = end - rows;
+        // Acquire each intersecting disk tile once per batch. Edge tiles
+        // have a shorter stride, and file scanlines start at the top.
+        for ty in start / edge..end.div_ceil(edge) {
+            for tx in 0..li.across {
+                let index = (ty * li.across + tx) as u32;
+                let id = TileId {
+                    file: chart.id,
+                    level: level as u8,
+                    tile: index,
+                };
+                let tile = self.cache.get(id).ok_or_else(|| {
+                    Error::other(format!(
+                        "{}: cannot read mip {level} tile {index}",
+                        chart.file.path().display()
+                    ))
+                })?;
+                if (tile.width, tile.height) != li.tile_size(index, edge) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                let top = ty * edge;
+                for y in top.max(start)..(top + tile.height).min(end) {
+                    let offset = (end - 1 - y) * li.width + tx * edge;
+                    for (x, pixel) in out[offset..offset + tile.width].iter_mut().enumerate() {
+                        let row = y - top;
+                        let rgba = match (self.linear, tile.data.alpha) {
+                            (true, true) => tile.rgba_half(x, row),
+                            (false, true) => tile.rgba_u8(x, row, &self.to_linear),
+                            (half, false) => {
+                                let [r, g, b] = if half {
+                                    tile.rgb_half(x, row)
+                                } else {
+                                    tile.rgb_u8(x, row, &self.to_linear)
+                                };
+                                [r, g, b, 1.]
+                            }
+                        };
+                        *pixel = crate::to_working(self.gamut.as_ref(), rgba);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The one place the payload is dispatched on: once per lookup rather than
     /// once per texel, and into a sampler monomorphised for that payload. See
     /// [`StreamingTexture::texel`] for what the alternatives cost. A texture
@@ -467,6 +549,85 @@ mod tests {
     use crate::UvTexture;
     use crate::tiled::{TILE_EDGE, write_tx};
     use crust_core::Texture2D;
+
+    #[test]
+    fn exr_upload_reads_clipped_tiles_and_flips_each_mip() {
+        let dir = std::env::temp_dir().join("crust_exr_upload_rows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("map.1002.exr");
+        let (w, h) = (128, 128);
+        let pixels: Vec<f32> = (0..w * h)
+            .flat_map(|i| [4., (i % w) as f32, (i / w) as f32, 0.5])
+            .collect();
+        let sizes = crate::tiled::write_tx_exr_rgba(&path, &pixels, w, h).unwrap();
+        let tex =
+            StreamingTexture::open(&dir.join("map.<UDIM>.exr"), ColorSpace::RAW, cache(4)).unwrap();
+        assert_eq!(tex.mip_size(1001, 0), None);
+        for (level, (width, height)) in sizes.into_iter().enumerate() {
+            assert_eq!(tex.mip_size(1002, level), Some((width, height)));
+            let mut rows = vec![[0.; 4]; width * height];
+            for (i, batch) in rows.chunks_mut(13 * width).enumerate() {
+                tex.read_mip_rows(1002, level, i * 13, batch).unwrap();
+            }
+            for (i, pixel) in rows.iter().enumerate() {
+                let expected = tex.texel_rgba::<true>(
+                    &tex.charts[0],
+                    level,
+                    &tex.charts[0].file.level(level),
+                    i % width,
+                    height - 1 - i / width,
+                );
+                assert_eq!(*pixel, expected);
+            }
+            assert!(tex.read_mip_rows(1002, level, height, &mut rows).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tx_upload_respects_container_alpha_and_colour_space() {
+        let dir = std::env::temp_dir().join("crust_tx_upload_rows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (128, 64);
+        let path = dir.join("mask.tx");
+        // Adjacent disk tiles have opaque and fractional alpha.
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| [32, 64, (i / w) as u8, if i % w < 64 { 255 } else { 128 }])
+            .collect();
+        let sizes = crate::tiled::write_tx_rgba(&path, &pixels, w, h).unwrap();
+        for space in [ColorSpace::RAW, ColorSpace::SRGB] {
+            let tex = StreamingTexture::open(&path, space, cache(4)).unwrap();
+            assert!(!tex.is_linear());
+            for (level, &(width, height)) in sizes.iter().enumerate() {
+                if level > 0 && tex.color_space().has_curve() {
+                    assert_eq!(tex.mip_size(0, level), None);
+                    continue;
+                }
+                assert_eq!(tex.mip_size(0, level), Some((width, height)));
+                let mut rows = vec![[0.; 4]; width * height];
+                tex.read_mip_rows(0, level, 0, &mut rows).unwrap();
+                for (i, pixel) in rows.iter().enumerate() {
+                    let chart = &tex.charts[0];
+                    let expected = tex.texel_rgba::<false>(
+                        chart,
+                        level,
+                        &chart.file.level(level),
+                        i % width,
+                        height - 1 - i / width,
+                    );
+                    assert_eq!(*pixel, crate::to_working(tex.gamut.as_ref(), expected));
+                }
+            }
+        }
+        let path = dir.join("hdr.tx");
+        crate::tiled::write_tx_exr(&path, &[4., 2., 0.5].repeat(w * h), w, h).unwrap();
+        let tex = StreamingTexture::open(&path, ColorSpace::RAW, cache(4)).unwrap();
+        let mut last = [[0.; 4]];
+        tex.read_mip_rows(0, tex.level_count() - 1, 0, &mut last)
+            .unwrap();
+        assert_eq!(last[0], [4., 2., 0.5, 1.]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The space conversions go to, as `--auto-tx` writes by default.
     fn acescg() -> crust_core::color::Space {

@@ -896,3 +896,24 @@ fn the_alpha_tables_are_raws() {
         );
     }
 }
+
+#[test]
+fn deferred_filtering_matches_eager_mips() {
+    let dir = scratch("deferred_mips");
+    let path = dir.join("checker.png");
+    image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([((x + y) % 2 * 255) as u8; 3]))
+        .save(&path)
+        .unwrap();
+    let load =
+        |mip| UvTexture::try_open_capped(&path, ColorSpace::RAW, mip, NonZeroUsize::MAX).unwrap();
+    let eager = load(true);
+    let lazy = DeferredMips {
+        base: load(false),
+        filtered: Default::default(),
+    };
+    assert_eq!(lazy.eval(0.1, 0.1, 0.), eager.eval(0.1, 0.1, 0.));
+    assert!(lazy.filtered.get().is_none());
+    assert_eq!(lazy.eval(0.1, 0.1, 0.5), eager.eval(0.1, 0.1, 0.5));
+    assert!(lazy.filtered.get().is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}

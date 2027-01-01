@@ -59,6 +59,7 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+use crust_core::mtlx::ImagePixels;
 use crust_core::{ColorSpace, ResolvedColorSpace, Texture2D};
 
 use crate::TransferCurve;
@@ -82,6 +83,7 @@ pub(crate) use mip::channels;
 pub(crate) use udim::existing_tiles;
 
 /// The decoded tiles, in whichever sample type the file warranted.
+#[derive(Clone)]
 enum Storage {
     /// Display-encoded bytes, decoded through [`UvTexture::to_linear`].
     U8(Vec<Tile<u8>>),
@@ -90,6 +92,7 @@ enum Storage {
 }
 
 /// A UV-addressed texture: one image, or a tile set.
+#[derive(Clone)]
 pub struct UvTexture {
     storage: Storage,
     /// Per-channel decode table, `u8` → linear `f32`. Holds the inverse sRGB
@@ -542,6 +545,35 @@ impl Texture2D for UvTexture {
         }
     }
 
+    fn image_pixels(&self, number: u32) -> Option<ImagePixels<'_>> {
+        let find = |id| {
+            if self.tiled {
+                id == number
+            } else {
+                number == 0
+            }
+        };
+        match &self.storage {
+            Storage::U8(tiles) if self.gamut.is_none() => {
+                let t = tiles.iter().find(|t| find(t.number))?;
+                Some(ImagePixels::Bytes {
+                    pixels: &t.levels[0].pixels,
+                    linear: &self.to_linear,
+                    alpha: t.alpha,
+                })
+            }
+            Storage::F32(tiles) => {
+                let t = tiles.iter().find(|t| find(t.number))?;
+                Some(ImagePixels::Linear {
+                    pixels: &t.levels[0].pixels,
+                    alpha: t.alpha,
+                })
+            }
+            // Matrix conversion must be applied after the transfer curve.
+            Storage::U8(_) => None,
+        }
+    }
+
     fn eval(&self, u: f32, v: f32, width: f32) -> [f32; 4] {
         let _p = crust_core::profile::scope(crust_core::profile::Section::Texture);
         if !u.is_finite() || !v.is_finite() {
@@ -557,6 +589,47 @@ impl Texture2D for UvTexture {
             (Storage::F32(tiles), true) => self.eval_tiles::<f32, true>(tiles, u, v, width),
         };
         crate::to_working(self.gamut.as_ref(), rgba)
+    }
+}
+
+/// Device renderers build their own pyramid. The uncommon CPU bake path
+/// can still ask for filtered samples, so materialize its chain on demand.
+pub(crate) struct DeferredMips {
+    pub base: UvTexture,
+    pub filtered: std::sync::OnceLock<UvTexture>,
+}
+
+impl Texture2D for DeferredMips {
+    fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+        self.base.image_tiles()
+    }
+
+    fn image_pixels(&self, number: u32) -> Option<ImagePixels<'_>> {
+        self.base.image_pixels(number)
+    }
+
+    fn eval(&self, u: f32, v: f32, width: f32) -> [f32; 4] {
+        if width <= 0. || !width.is_finite() {
+            return self.base.eval(u, v, width);
+        }
+        let texture = self.filtered.get_or_init(|| {
+            let mut t = self.base.clone();
+            match &mut t.storage {
+                Storage::U8(tiles) => {
+                    let steps = t.space.code_steps();
+                    for tile in tiles {
+                        tile.build_pyramid(&t.to_linear, &steps);
+                    }
+                }
+                Storage::F32(tiles) => {
+                    for tile in tiles {
+                        tile.build_pyramid_linear();
+                    }
+                }
+            }
+            t
+        });
+        texture.eval(u, v, width)
     }
 }
 

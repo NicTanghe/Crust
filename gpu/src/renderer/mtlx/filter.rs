@@ -68,7 +68,26 @@ fn check_vram(stream: &CudaStream, required: usize, pending: usize) -> Result<()
     Ok(())
 }
 
-/// Keep level zero contiguous for a single upload. Append each tile's
+// Upload a bounded number of rows at once, even for an 8K float image.
+const CHUNK_PIXELS: usize = 1 << 20;
+
+// The device computes the next dimensions without a lookup table. Files
+// rounded down on odd axes need a fresh chain from level zero.
+fn compatible_chain(texture: &crust_core::TextureRef, mut tile: Tile) -> bool {
+    let mut level = 0;
+    while tile.width > 1 || tile.height > 1 {
+        level += 1;
+        tile = tile.smaller();
+        if texture.0.mip_size(tile.number, level)
+            != Some((tile.width as usize, tile.height as usize))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Keep level zero contiguous for device lookups. Append each tile's
 /// reductions in order so all launches can share the render stream.
 pub(crate) fn upload(
     stream: &CudaStream,
@@ -81,17 +100,40 @@ pub(crate) fn upload(
     let base = atlas.texels.as_slice();
     let tiles = atlas.tiles.as_slice();
     let mut layout = tiles.to_vec();
+    for &index in atlas.native.keys() {
+        layout[index].offset += base.len() as u32;
+    }
     let count = if enabled {
-        mip_layout(base.len(), &mut layout)? as usize
+        mip_layout(atlas.texel_count(), &mut layout)? as usize
     } else {
-        base.len()
+        atlas.texel_count()
     };
+    let staging = atlas
+        .native
+        .iter()
+        .map(|(&i, texture)| {
+            use crust_core::mtlx::ImagePixels;
+            let tile = tiles[i];
+            let n = (tile.width * tile.height) as usize;
+            let n = n.min(CHUNK_PIXELS.max(tile.width as usize));
+            match texture.0.image_pixels(tile.number) {
+                Some(ImagePixels::Bytes { alpha, linear, .. }) => {
+                    n * (3 + alpha as usize) + size_of_val(linear)
+                }
+                Some(ImagePixels::Linear { alpha, .. }) => {
+                    n * (3 + alpha as usize) * size_of::<f32>()
+                }
+                None => 0,
+            }
+        })
+        .max()
+        .unwrap_or(0);
     let required =
         size_of_val(atlas.values.as_slice()) + count * size_of::<Value>() + size_of_val(tiles);
     if required > 0 {
-        check_vram(stream, required, frame_bytes)?;
+        check_vram(stream, required + staging, frame_bytes)?;
     }
-    if !enabled || base.is_empty() {
+    if atlas.native.is_empty() && (!enabled || base.is_empty()) {
         return Ok((
             profile.upload(stream, base)?,
             profile.upload(stream, tiles)?,
@@ -107,11 +149,133 @@ pub(crate) fn upload(
         // aliases. Each launch reads and writes disjoint ranges on one stream.
         Ok(unsafe { DeviceBuffer::from_storage_copy(storage, len as usize)? })
     };
-    let t = profile.stamp();
-    region(0, base.len() as u32)?.copy_from_host(stream, base)?;
-    profile.finish("scene_upload", t, size_of_val(base));
+    if !base.is_empty() {
+        let t = profile.stamp();
+        region(0, base.len() as u32)?.copy_from_host(stream, base)?;
+        profile.finish("scene_upload", t, size_of_val(base));
+    }
+    let mut imported = vec![false; layout.len()];
+    let mut rows = Vec::new();
+    for (&index, texture) in &atlas.native {
+        use crust_core::mtlx::ImagePixels;
+        let tile = layout[index];
+        let width = tile.width as usize;
+        let height = tile.height as usize;
+        if texture.0.mip_size(tile.number, 0) == Some((width, height)) {
+            let full = enabled && compatible_chain(texture, tile);
+            imported[index] = full;
+            let mut dst = tile;
+            let mut level = 0;
+            loop {
+                let (w, h) = (dst.width as usize, dst.height as usize);
+                let batch = (CHUNK_PIXELS / w).max(1);
+                for first in (0..h).step_by(batch) {
+                    let len = w * batch.min(h - first);
+                    rows.resize(len, [0.; 4]);
+                    let t = profile.stamp();
+                    texture
+                        .0
+                        .read_mip_rows(tile.number, level, first, &mut rows)?;
+                    let bytes = size_of_val(rows.as_slice());
+                    profile.finish(
+                        if level == 0 {
+                            "texture_base_read"
+                        } else {
+                            "texture_mip_read"
+                        },
+                        t,
+                        bytes,
+                    );
+                    let offset = (dst.offset as usize + first * w) * size_of::<Value>();
+                    let storage = data.storage().slice_bytes(offset, bytes)?;
+                    // SAFETY: Value is repr(C) with a single [f32;4] field.
+                    // Each batch writes a disjoint region before sampling.
+                    let mut target =
+                        unsafe { DeviceBuffer::<[f32; 4]>::from_storage_copy(storage, len)? };
+                    let t = profile.stamp();
+                    target.copy_from_host(stream, &rows)?;
+                    profile.finish("scene_upload", t, bytes);
+                }
+                if !full || (w == 1 && h == 1) {
+                    break;
+                }
+                dst = dst.smaller();
+                level += 1;
+            }
+            continue;
+        }
+        let pixels = texture
+            .0
+            .image_pixels(tile.number)
+            .ok_or("Missing resident texture tile")?;
+        let (bytes, floats, alpha, len) = match pixels {
+            ImagePixels::Bytes {
+                pixels,
+                linear,
+                alpha,
+            } => (pixels, linear.as_slice(), alpha, pixels.len()),
+            ImagePixels::Linear { pixels, alpha } => (&[][..], pixels, alpha, pixels.len()),
+        };
+        let channels = if alpha { 4 } else { 3 };
+        let stride = width * channels;
+        if len != height * stride {
+            return Err("Inconsistent texture tile shape".into());
+        }
+        let chunk = (CHUNK_PIXELS / width).max(1);
+        let table = if bytes.is_empty() {
+            None
+        } else {
+            Some(profile.upload(stream, floats)?)
+        };
+        for y in (0..height).step_by(chunk) {
+            let end = (y + chunk).min(height);
+            let range = y * stride..end * stride;
+            let source = profile.upload(
+                stream,
+                if bytes.is_empty() {
+                    &[]
+                } else {
+                    &bytes[range.clone()]
+                },
+            )?;
+            let linear;
+            let values = if let Some(lut) = &table {
+                lut
+            } else {
+                linear = profile.upload(stream, &floats[range])?;
+                &linear
+            };
+            let rows = (end - y) as u32;
+            let n = rows * tile.width;
+            let mut output = region(tile.offset + ((height - end) * width) as u32, n)?;
+            let launch = module.prepare_unpack_texture(LaunchConfig1D::new(
+                n.div_ceil(BLOCK_SIZE),
+                BLOCK_SIZE,
+                0,
+            ))?;
+            profile.kernel(stream, "texture_unpack", || {
+                module.unpack_texture(
+                    stream,
+                    &launch,
+                    &source,
+                    values,
+                    tile.width,
+                    rows,
+                    channels as u32,
+                    &mut output,
+                )?;
+                Ok(())
+            })?;
+        }
+    }
     let descriptors = profile.upload(stream, &layout)?;
-    for &tile in &layout {
+    if !enabled {
+        return Ok((data, descriptors));
+    }
+    for (&tile, from_file) in layout.iter().zip(imported) {
+        if from_file {
+            continue;
+        }
         let mut src = tile;
         while src.width > 1 || src.height > 1 {
             let dst = src.smaller();
@@ -325,6 +489,128 @@ mod tests {
         assert!(needed < texture_budget(2048 * mib, 128 * mib));
         assert!(needed > texture_budget(2048 * mib, 512 * mib));
         assert_eq!(texture_budget(10, 11), 0);
+    }
+
+    #[test]
+    fn cuda_authored_mips_and_incompatible_chain_fallback() -> Result<()> {
+        use crust_core::mtlx::{Texture, TextureRef};
+        struct Pyramid;
+        impl Texture for Pyramid {
+            fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+                vec![(1001, 4, 4), (1002, 3, 3)]
+            }
+            fn mip_size(&self, n: u32, l: usize) -> Option<(usize, usize)> {
+                let w = if n == 1001 { 4usize } else { 3 };
+                let d = w >> l;
+                (d > 0).then_some((d, d))
+            }
+            fn read_mip_rows(
+                &self,
+                n: u32,
+                l: usize,
+                _: usize,
+                out: &mut [[f32; 4]],
+            ) -> std::io::Result<()> {
+                assert!(n == 1001 || l == 0);
+                // Authored mips are deliberately different from a box average.
+                out.fill([n as f32, l as f32, 3., 0.5]);
+                Ok(())
+            }
+            fn eval(&self, _: f32, _: f32, _: f32) -> [f32; 4] {
+                panic!("unexpected point sampling")
+            }
+        }
+        let mut atlas = Atlas::default();
+        atlas.upload_image(&TextureRef(std::sync::Arc::new(Pyramid)))?;
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.default_stream();
+        // SAFETY: the test binary embeds this module.
+        let module = unsafe { kernels::load(&ctx)? };
+        for enabled in [false, true] {
+            let (data, desc) = upload(&stream, &module, &atlas, enabled, 0, &Default::default())?;
+            let values = data.to_host_vec(&stream)?;
+            assert_eq!(values.len(), if enabled { 35 } else { 25 });
+            for mut tile in desc.to_host_vec(&stream)? {
+                let mut level = 0;
+                loop {
+                    let expected = if tile.number == 1001 {
+                        level as f32
+                    } else {
+                        0.
+                    };
+                    for i in tile.offset..tile.offset + tile.width * tile.height {
+                        assert_eq!(
+                            values[i as usize].0,
+                            [tile.number as f32, expected, 3., 0.5]
+                        );
+                    }
+                    if !enabled || tile.width == 1 {
+                        break;
+                    }
+                    tile = tile.smaller();
+                    level += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_mixed_texture_rows_and_alpha() -> Result<()> {
+        use crust_core::mtlx::{ImagePixels, Texture, TextureRef};
+        struct Fixture {
+            bytes: Vec<u8>,
+            linear: [f32; 256],
+            floats: Vec<f32>,
+        }
+        impl Texture for Fixture {
+            fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+                vec![(1001, 128, 128), (1002, 1, 1), (1003, 128, 128)]
+            }
+            fn image_pixels(&self, number: u32) -> Option<ImagePixels<'_>> {
+                match number {
+                    1001 => Some(ImagePixels::Bytes {
+                        pixels: &self.bytes,
+                        linear: &self.linear,
+                        alpha: true,
+                    }),
+                    1003 => Some(ImagePixels::Linear {
+                        pixels: &self.floats,
+                        alpha: false,
+                    }),
+                    _ => None,
+                }
+            }
+            fn eval(&self, _: f32, _: f32, _: f32) -> [f32; 4] {
+                [7.; 4]
+            }
+        }
+        let source = TextureRef(std::sync::Arc::new(Fixture {
+            bytes: (0..128 * 128)
+                .flat_map(|i| [(i / 128) as u8, (i % 128) as u8, 0, 128])
+                .collect(),
+            linear: std::array::from_fn(|i| i as f32 * 0.125),
+            floats: [4., 0.25, -0.5].repeat(128 * 128),
+        }));
+        let mut atlas = Atlas::default();
+        assert_eq!(atlas.upload_image(&source)?, (0, 3));
+        assert_eq!(atlas.upload_image(&source)?, (0, 3));
+        assert_eq!(atlas.texels.len(), 1);
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.default_stream();
+        // SAFETY: this test binary embeds the kernel bundle.
+        let module = unsafe { kernels::load(&ctx)? };
+        for enabled in [false, true] {
+            let (data, desc) = upload(&stream, &module, &atlas, enabled, 0, &Default::default())?;
+            let tiles = desc.to_host_vec(&stream)?;
+            let values = data.to_host_vec(&stream)?;
+            let at = |i: usize, j: usize| values[tiles[i].offset as usize + j].0;
+            assert_eq!(at(0, 2), [127. * 0.125, 0.25, 0., 128. / 255.]);
+            assert_eq!(at(0, 127 * 128), [0., 0., 0., 128. / 255.]);
+            assert_eq!(at(1, 0), [7.; 4]);
+            assert_eq!(at(2, 0), [4., 0.25, -0.5, 1.]);
+        }
+        Ok(())
     }
 
     #[test]

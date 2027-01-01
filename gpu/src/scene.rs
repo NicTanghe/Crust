@@ -83,7 +83,10 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
     if std::env::var_os("CRUST_TEX_MAX").is_none() {
         config.tex_max = std::num::NonZeroUsize::MAX;
     }
-    let scene = snapshot::from_usd(path, &crust_assets::FileAssets::with_config(config))?;
+    let scene = snapshot::from_usd(
+        path,
+        &crust_assets::FileAssets::with_config(config).with_deferred_texture_mips(),
+    )?;
     let (width, height) = scene.settings.get_dimensions();
     let samples = scene.settings.samples_per_pixel();
     let depth = scene.settings.max_depth();

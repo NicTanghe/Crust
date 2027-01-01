@@ -280,6 +280,7 @@ pub struct FileAssets {
     /// unless constructed [`FileAssets::with_config`]. Every texture-policy
     /// decision below reads it, never the environment.
     config: crust_core::Config,
+    defer_texture_mips: bool,
     /// The tile cache every streaming texture shares. Present whether or not
     /// streaming is on, so the counters can be reported either way — an empty
     /// one costs 64 empty maps.
@@ -472,6 +473,7 @@ impl FileAssets {
         );
         FileAssets {
             config,
+            defer_texture_mips: false,
             cache: std::sync::Arc::new(tiled::TileCache::new(budget, max_open_files)),
             streaming,
             auto_tx: false,
@@ -485,6 +487,13 @@ impl FileAssets {
             preloaded_textures: std::sync::atomic::AtomicU64::new(0),
             preloaded_texture_bytes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Delay CPU UV mipmaps until the first filtered CPU sample. Use when
+    /// uploading the full-resolution tiles to a device with its own mip builder.
+    pub fn with_deferred_texture_mips(mut self) -> Self {
+        self.defer_texture_mips = true;
+        self
     }
 
     /// Converts textures on first use: before a UV texture is opened, every
@@ -970,7 +979,12 @@ impl FileAssets {
         }
         let started = Instant::now();
         let (mip, max_edge) = (self.config.tex_mip, self.config.tex_max);
-        let loaded = match UvTexture::try_open_capped(path, space, mip, max_edge) {
+        let loaded = match UvTexture::try_open_capped(
+            path,
+            space,
+            mip && !self.defer_texture_mips,
+            max_edge,
+        ) {
             Ok(t) => t,
             Err(e) => {
                 // The one place a texture failure becomes the seam's `None`,
@@ -1001,7 +1015,15 @@ impl FileAssets {
             started.elapsed()
         );
         let bytes = loaded.bytes() as u64;
-        Some((std::sync::Arc::new(loaded), Some(bytes)))
+        let texture: std::sync::Arc<dyn Texture2D> = if mip && self.defer_texture_mips {
+            std::sync::Arc::new(uv_texture::DeferredMips {
+                base: loaded,
+                filtered: Default::default(),
+            })
+        } else {
+            std::sync::Arc::new(loaded)
+        };
+        Some((texture, Some(bytes)))
     }
 
     fn decode_light_texture(

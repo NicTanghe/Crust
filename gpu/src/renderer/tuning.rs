@@ -86,7 +86,7 @@ fn cache_path(
     [
         atlas.nodes.len(),
         atlas.code.len(),
-        atlas.texels.len(),
+        atlas.texel_count(),
         atlas.values.len(),
     ]
     .hash(&mut key);

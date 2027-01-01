@@ -42,9 +42,9 @@ pub(super) fn decode_tile(
     // `to_rgba8` narrows the colour exactly as `to_rgb8` does, so the RGB of
     // a kept alpha's tile is the bytes an RGB decode of it would hold.
     let (src, alpha) = if authored_alpha {
-        crate::drop_opaque_alpha(decoded.to_rgba8().into_raw(), u8::MAX)
+        crate::drop_opaque_alpha(decoded.into_rgba8().into_raw(), u8::MAX)
     } else {
-        (decoded.to_rgb8().into_raw(), false)
+        (decoded.into_rgb8().into_raw(), false)
     };
     let max_edge = max_edge.get();
     let factor = (sw.div_ceil(max_edge)).max(sh.div_ceil(max_edge)).max(1);

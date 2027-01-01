@@ -76,6 +76,44 @@ mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn unpack_texture(
+        bytes: &[u8],
+        floats: &[f32],
+        width: u32,
+        rows: u32,
+        channels: u32,
+        mut output: DisjointSlice<Value>,
+    ) {
+        let idx = thread::index_1d();
+        let i = idx.get() as u32;
+        if let Some(pixel) = output.get_mut(idx) {
+            // The input is top-down. Device texels are ordered by increasing V.
+            let p = (((rows - 1 - i / width) * width + i % width) * channels) as usize;
+            *pixel = if bytes.is_empty() {
+                Value([
+                    floats[p],
+                    floats[p + 1],
+                    floats[p + 2],
+                    if channels == 4 { floats[p + 3] } else { 1. },
+                ])
+            } else {
+                Value([
+                    floats[bytes[p] as usize],
+                    floats[bytes[p + 1] as usize],
+                    floats[bytes[p + 2] as usize],
+                    if channels == 4 {
+                        bytes[p + 3] as f32 / 255.
+                    } else {
+                        1.
+                    },
+                ])
+            };
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
     pub fn reduce(input: &[Value], width: u32, height: u32, mut output: DisjointSlice<Value>) {
         let idx = thread::index_1d();
         let i = idx.get() as u32;

@@ -8,6 +8,21 @@
 
 use std::sync::Arc;
 
+/// Borrowed level-zero rows in raster order (top first). RGB or RGBA with
+/// associated alpha. Decode byte RGB through the supplied table and alpha
+/// as coverage. Floating point pixels are already in working space.
+pub enum ImagePixels<'a> {
+    Bytes {
+        pixels: &'a [u8],
+        linear: &'a [f32; 256],
+        alpha: bool,
+    },
+    Linear {
+        pixels: &'a [f32],
+        alpha: bool,
+    },
+}
+
 /// A UV-addressed texture the host has opened and can sample.
 ///
 /// The compiled [`crate::Program`] holds `Arc<dyn Texture>` handles and calls
@@ -19,6 +34,30 @@ pub trait Texture: Send + Sync {
     /// Hosts without a discrete image representation leave this empty.
     fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
         Vec::new()
+    }
+
+    /// Optional bulk access for device upload. The tile number and dimensions
+    /// come from `image_tiles`. Return None when sampling is required.
+    fn image_pixels(&self, _number: u32) -> Option<ImagePixels<'_>> {
+        None
+    }
+
+    /// Optional file-backed pyramid for device upload. Level zero must
+    /// match image_tiles. Only offer levels filtered in linear light.
+    fn mip_size(&self, _number: u32, _level: usize) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Fill complete rows in increasing V order with working-space RGBA.
+    /// The caller supplies the first row and storage for a whole number of rows.
+    fn read_mip_rows(
+        &self,
+        _number: u32,
+        _level: usize,
+        _first: usize,
+        _out: &mut [[f32; 4]],
+    ) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Samples at `(u, v)` over a footprint `width` wide, returning linear

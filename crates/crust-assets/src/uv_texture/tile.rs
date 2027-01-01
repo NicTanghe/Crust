@@ -5,6 +5,7 @@ use super::mip::{reduce_half, reduce_half_linear};
 
 /// One resolution of one tile: row-major RGB, or RGBA when the tile carries
 /// alpha — display-encoded bytes (`u8`) or linear floats (`f32`).
+#[derive(Clone)]
 pub(super) struct Level<T> {
     pub(super) pixels: Vec<T>,
     pub(super) width: usize,
@@ -58,6 +59,7 @@ impl Texel for f32 {
 /// one texel. A tile with a single level is the pre-pyramid behaviour exactly:
 /// no level to select between, so `width` is ignored structurally rather than
 /// by a branch, which is what `CRUST_TEX_MIP=0` relies on.
+#[derive(Clone)]
 pub(super) struct Tile<T> {
     /// UDIM number, `1001 + u + 10·v`.
     pub(super) number: u32,

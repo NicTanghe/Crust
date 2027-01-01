@@ -35,11 +35,21 @@ pub(crate) struct Atlas {
     pub nodes: Vec<Node>,
     pub values: Vec<Param>,
     pub code: Vec<Instruction>,
+    // Sampled fallback tiles form the prefix. Native tiles follow in the
+    // device atlas, and keep their original decoder storage alive until upload.
     pub texels: Vec<Value>,
+    native: std::collections::BTreeMap<usize, crust_core::TextureRef>,
+    native_count: usize,
     pub tiles: Vec<Tile>,
     pub cells: Vec<u32>,
     pub peak: u32,
     images: std::collections::HashMap<usize, (u32, u32)>,
+}
+
+impl Atlas {
+    pub(super) fn texel_count(&self) -> usize {
+        self.texels.len() + self.native_count
+    }
 }
 
 #[repr(C)]
