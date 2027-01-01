@@ -142,8 +142,8 @@ impl Visibility<'_> {
     }
 
     #[inline]
-    fn blocked(self, mut ray: Ray, seed: &mut u32) -> bool {
-        if !self.cutouts {
+    fn blocked<const CONSTANT: bool>(self, mut ray: Ray, seed: &mut u32) -> bool {
+        if CONSTANT || !self.cutouts {
             return self.world.occluded(ray);
         }
         let mut normal = Vec3::ZERO;
@@ -287,7 +287,7 @@ impl Lobe {
 }
 
 #[inline]
-fn illumination(
+fn illumination<const CONSTANT: bool>(
     p: Vec3,
     side: Vec3,
     lobe: Lobe,
@@ -311,7 +311,7 @@ fn illumination(
             let density = sky.pdf(settings, lights, ray, q, radiance);
             if density > 0.
                 && lights.hit(ray, u32::MAX, true).0 == u32::MAX
-                && !visibility.blocked(ray, seed)
+                && !visibility.blocked::<CONSTANT>(ray, seed)
             {
                 let (f, bsdf) = lobe.eval(wi, weight);
                 let w = if settings.sampling == MIS {
@@ -377,7 +377,7 @@ fn illumination(
     let shadow = Ray::new(p, wi, EPS, d - EPS);
     if f == Vec3::ZERO
         || lights.hit(shadow, id, true).0 != u32::MAX
-        || visibility.blocked(shadow, seed)
+        || visibility.blocked::<CONSTANT>(shadow, seed)
     {
         return total;
     }
@@ -386,7 +386,7 @@ fn illumination(
     } else {
         1.
     };
-    let radiance = if s.kind == 0 {
+    let radiance = if CONSTANT || s.kind == 0 {
         s.emission
     } else {
         let point = p + wi * d;
@@ -410,7 +410,7 @@ fn illumination(
 }
 
 #[inline(always)]
-fn sample(
+pub(super) fn sample<const CONSTANT: bool>(
     i: u32,
     s: Settings,
     materials: &[Material],
@@ -485,7 +485,7 @@ fn sample(
             maps,
             materials,
             ids: material_ids,
-            cutouts: s.cutouts != 0,
+            cutouts: !CONSTANT && s.cutouts != 0,
             diameter,
             spread,
         };
@@ -498,14 +498,14 @@ fn sample(
         } else {
             materials[material_ids[id as usize] as usize].kind
         };
-        let emitter = if source != u32::MAX {
+        let emitter = if CONSTANT || source != u32::MAX {
             source
         } else {
             maps.source(kind)
         };
         if emitter != u32::MAX && !primary_light {
             let area = lights.areas[emitter as usize];
-            let geometry = area.kind != 0;
+            let geometry = !CONSTANT && area.kind != 0;
             if geometry || area.radius > 0. || area.light_normal.dot(ray.direction) < 0. {
                 let t = if geometry { ray.t_max } else { light_t };
                 let w = if compete {
@@ -588,7 +588,7 @@ fn sample(
         let view = -ray.direction;
         let geom = normal;
         let mut debug = Vec3::ZERO;
-        let event = if material.kind >= GRAPH {
+        let event = if !CONSTANT && material.kind >= GRAPH {
             maps.scatter(
                 &mut material,
                 hit,
@@ -676,13 +676,13 @@ fn sample(
                 spread,
                 ..visibility
             };
-            let mut direct = illumination(
+            let mut direct = illumination::<CONSTANT>(
                 p, geom, lobe, next, s, lights, sky, shadow, n as f32, seq, domain, seed,
             );
             if eta > 0. {
                 // Refraction starts on the opposite side of the geometric surface.
                 direct = direct
-                    + illumination(
+                    + illumination::<CONSTANT>(
                         hit - geom * EPS,
                         -geom,
                         lobe,
@@ -778,7 +778,7 @@ pub(super) struct Sum {
 }
 
 #[inline]
-pub(super) fn integrate(
+pub(super) fn integrate<const CONSTANT: bool>(
     i: u32,
     samples: &[u32],
     survival_boost: f32,
@@ -807,7 +807,7 @@ pub(super) fn integrate(
         } else {
             resume.seed
         };
-        let path = sample(
+        let path = sample::<CONSTANT>(
             i,
             s,
             materials,

@@ -88,7 +88,7 @@ pub(crate) struct Param {
     weight: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Maps<'a> {
     pub charts: &'a [Chart],
     pub terms: &'a [Term],

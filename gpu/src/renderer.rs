@@ -178,6 +178,139 @@ mod kernels {
         }
     }
 
+    // One queued continuation per lane. No graph interpreter, spill storage
+    // or camera accumulation is needed for constant-material scenes.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn resume_constant(
+        params: &[Settings],
+        samples: &[u32],
+        materials: &[Material],
+        material_ids: &[u32],
+        blocks: &[Block],
+        nodes: &[Node],
+        sky: &[Vec3],
+        aliases: &[Alias],
+        areas: &[Light],
+        light_nodes: &[LightNode],
+        portals: &[Portal],
+        start: u64,
+        base: u32,
+        pixels: u32,
+        active: &[u32],
+        queue: &[Pending],
+        mut partial: DisjointSlice<Pixel>,
+    ) {
+        let idx = thread::index_1d();
+        let i = idx.get() as u32;
+        let s = params[0];
+        if i >= pixels * s.split {
+            return;
+        }
+        let resume = queue[i as usize];
+        let job = base + i % pixels;
+        let index = if active.is_empty() {
+            job
+        } else {
+            adaptive::pixel(job, active, s.width, s.height)
+        };
+        if let Some(slot) = partial.get_mut(idx) {
+            *slot = if resume.depth == 0 || index == u32::MAX {
+                Pixel {
+                    beauty: Vec3::ZERO,
+                    direct: Vec3::ZERO,
+                }
+            } else {
+                let seq = sampler::Sequence::new(
+                    samples,
+                    index % s.width,
+                    index / s.width,
+                    s.frame,
+                    start,
+                    1 + i / pixels,
+                );
+                let mut seed = resume.seed;
+                transport::sample::<true>(
+                    index,
+                    s,
+                    materials,
+                    material_ids,
+                    Maps::default(),
+                    &World { nodes, blocks },
+                    Sky {
+                        pixels: sky,
+                        table: aliases,
+                    },
+                    Lights {
+                        areas,
+                        nodes: light_nodes,
+                        portals,
+                    },
+                    seq,
+                    1.,
+                    &mut seed,
+                    resume,
+                    Branches::NONE,
+                )
+            };
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn render_constant(
+        params: &[Settings],
+        samples: &[u32],
+        history: &[Stats],
+        materials: &[Material],
+        material_ids: &[u32],
+        blocks: &[Block],
+        nodes: &[Node],
+        sky: &[Vec3],
+        aliases: &[Alias],
+        areas: &[Light],
+        light_nodes: &[LightNode],
+        portals: &[Portal],
+        start: u64,
+        end: u64,
+        workers: u32,
+        base: u32,
+        jobs: u32,
+        active: &[u32],
+        queue: DisjointSlice<Pending>,
+        partial: DisjointSlice<Pixel>,
+        output: DisjointSlice<Sum>,
+    ) {
+        trace_jobs::<true>(
+            thread::index_1d().get() as u32,
+            params,
+            samples,
+            history,
+            materials,
+            material_ids,
+            blocks,
+            nodes,
+            sky,
+            aliases,
+            areas,
+            light_nodes,
+            portals,
+            start,
+            end,
+            workers,
+            base,
+            jobs,
+            0,
+            active,
+            queue,
+            partial,
+            output,
+            Maps::default(),
+        );
+    }
+
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
@@ -210,9 +343,9 @@ mod kernels {
         jobs: u32,
         resuming: u32,
         active: &[u32],
-        mut queue: DisjointSlice<Pending>,
-        mut partial: DisjointSlice<Pixel>,
-        mut output: DisjointSlice<Sum>,
+        queue: DisjointSlice<Pending>,
+        partial: DisjointSlice<Pixel>,
+        output: DisjointSlice<Sum>,
     ) {
         let lane = thread::index_1d().get() as u32;
         if lane >= workers {
@@ -226,100 +359,159 @@ mod kernels {
             // allocation size by workers. No other lane uses these values.
             unsafe { mtlx::Spill::new(scratch.as_mut_ptr().add((lane * stride) as usize), stride) }
         };
-        let mut i = lane;
-        let s = params[0];
-        while i < jobs {
-            let child = resuming != 0;
-            let n = if child { 1 } else { s.split };
-            // SAFETY: camera lanes own disjoint columns of a jobs * split
-            // queue. Child lanes consume one element each in the next launch.
-            // With splitting disabled no queue pointer is dereferenced.
-            let (resume, branches) = unsafe {
-                let ptr = queue.as_mut_ptr();
-                let ray = if child {
-                    *ptr.add(i as usize)
-                } else {
-                    Pending::EMPTY
-                };
-                let start = if n > 1 { ptr.add(i as usize) } else { ptr };
-                (ray, Branches::new(start, jobs, n))
-            };
-            branches.clear();
-            let (job, branch) = if child {
-                let pixels = jobs / s.split;
-                (base + i % pixels, 1 + i / pixels)
+
+        trace_jobs::<false>(
+            lane,
+            params,
+            samples,
+            history,
+            materials,
+            material_ids,
+            blocks,
+            nodes,
+            sky,
+            aliases,
+            areas,
+            light_nodes,
+            portals,
+            start,
+            end,
+            workers,
+            base,
+            jobs,
+            resuming,
+            active,
+            queue,
+            partial,
+            output,
+            Maps {
+                charts,
+                terms,
+                spill,
+                nodes: graph,
+                values,
+                code,
+                tiles,
+                cells,
+                texels,
+            },
+        );
+    }
+}
+
+#[inline(always)]
+fn trace_jobs<const CONSTANT: bool>(
+    lane: u32,
+    params: &[Settings],
+    samples: &[u32],
+    history: &[Stats],
+    materials: &[Material],
+    material_ids: &[u32],
+    blocks: &[Block],
+    nodes: &[Node],
+    sky: &[Vec3],
+    aliases: &[Alias],
+    areas: &[Light],
+    light_nodes: &[LightNode],
+    portals: &[Portal],
+    start: u64,
+    end: u64,
+    workers: u32,
+    base: u32,
+    jobs: u32,
+    resuming: u32,
+    active: &[u32],
+    mut queue: DisjointSlice<Pending>,
+    mut partial: DisjointSlice<Pixel>,
+    mut output: DisjointSlice<Sum>,
+    maps: Maps<'_>,
+) {
+    if lane >= workers {
+        return;
+    }
+    let mut i = lane;
+    let s = params[0];
+    while i < jobs {
+        let child = resuming != 0;
+        let n = if child { 1 } else { s.split };
+        // SAFETY: camera lanes own disjoint columns of a jobs * split
+        // queue. Child lanes consume one element each in the next launch.
+        // With splitting disabled no queue pointer is dereferenced.
+        let (resume, branches) = unsafe {
+            let ptr = queue.as_mut_ptr();
+            let ray = if child {
+                *ptr.add(i as usize)
             } else {
-                (base + i, 0)
+                Pending::EMPTY
             };
-            let index = if active.is_empty() {
-                job
-            } else {
-                adaptive::pixel(job, active, s.width, s.height)
-            };
-            if index == u32::MAX {
-                i += workers;
-                continue;
-            }
-            let result = if child && resume.depth == 0 {
-                Pixel {
-                    beauty: Vec3::ZERO,
-                    direct: Vec3::ZERO,
-                }
-            } else {
-                transport::integrate(
-                    index,
-                    samples,
-                    if !child && s.rr == roulette::VARIANCE {
-                        history[index as usize].survival_boost()
-                    } else {
-                        1.
-                    },
-                    branch,
-                    s,
-                    materials,
-                    material_ids,
-                    Maps {
-                        charts,
-                        terms,
-                        spill,
-                        nodes: graph,
-                        values,
-                        code,
-                        tiles,
-                        cells,
-                        texels,
-                    },
-                    &World { nodes, blocks },
-                    Sky {
-                        pixels: sky,
-                        table: aliases,
-                    },
-                    Lights {
-                        areas,
-                        nodes: light_nodes,
-                        portals,
-                    },
-                    start,
-                    end,
-                    resume,
-                    branches,
-                )
-            };
-            // SAFETY: grid-stride iteration assigns every job to one lane.
-            // Child jobs are bounded by partial.len(), camera jobs by the tile.
-            unsafe {
-                if child {
-                    *partial.as_mut_ptr().add(i as usize) = result;
-                } else if !active.is_empty() {
-                    // Adaptive launches reserve one extra plane after the queue.
-                    let offset = if s.split > 1 { s.split * jobs } else { 0 };
-                    *partial.as_mut_ptr().add((offset + i) as usize) = result;
-                } else {
-                    (*output.as_mut_ptr().add((base + i) as usize)).add(result);
-                }
-            }
+            let start = if n > 1 { ptr.add(i as usize) } else { ptr };
+            (ray, Branches::new(start, jobs, n))
+        };
+        branches.clear();
+        let (job, branch) = if child {
+            let pixels = jobs / s.split;
+            (base + i % pixels, 1 + i / pixels)
+        } else {
+            (base + i, 0)
+        };
+        let index = if active.is_empty() {
+            job
+        } else {
+            adaptive::pixel(job, active, s.width, s.height)
+        };
+        if index == u32::MAX {
             i += workers;
+            continue;
         }
+        let result = if child && resume.depth == 0 {
+            Pixel {
+                beauty: Vec3::ZERO,
+                direct: Vec3::ZERO,
+            }
+        } else {
+            transport::integrate::<CONSTANT>(
+                index,
+                samples,
+                if !child && s.rr == roulette::VARIANCE {
+                    history[index as usize].survival_boost()
+                } else {
+                    1.
+                },
+                branch,
+                s,
+                materials,
+                material_ids,
+                maps,
+                &World { nodes, blocks },
+                Sky {
+                    pixels: sky,
+                    table: aliases,
+                },
+                Lights {
+                    areas,
+                    nodes: light_nodes,
+                    portals,
+                },
+                start,
+                end,
+                resume,
+                branches,
+            )
+        };
+        // SAFETY: grid-stride iteration assigns every job to one lane.
+        // Child jobs are bounded by partial.len(), camera jobs by the tile.
+        unsafe {
+            if child {
+                *partial.as_mut_ptr().add(i as usize) = result;
+            } else if !active.is_empty() {
+                // Adaptive launches reserve one extra plane after the queue.
+                let offset = if s.split > 1 { s.split * jobs } else { 0 };
+                *partial.as_mut_ptr().add((offset + i) as usize) = result;
+            } else {
+                (*output.as_mut_ptr().add((base + i) as usize)).add(result);
+            }
+        }
+        i += workers;
     }
 }
 
@@ -415,6 +607,7 @@ fn render_configured(
         s.split = 1;
     }
     let t = profile.stamp();
+    let constant_lights = areas.iter().all(|light| light.kind == 0);
     let light_nodes = lights::build(areas);
     let host_aliases = environment::build(&mut s, sky)?;
     println!(
@@ -467,6 +660,23 @@ fn render_configured(
         palette.len(),
         size_of_val(palette.as_slice()) + size_of_val(ids.as_slice())
     );
+    // The specialized kernels omit graph evaluation and assume every
+    // light is analytic. Keep the general path for all other scenes.
+    let specialize = s.cutouts == 0
+        && atlas.charts.is_empty()
+        && atlas.peak == 0
+        && constant_lights
+        && palette.iter().all(|m| m.kind < mtlx::GRAPH);
+    if profile.enabled() {
+        println!(
+            "Transport kernel | {}",
+            if specialize {
+                "render_constant"
+            } else {
+                "render"
+            }
+        );
+    }
     let attributes = profile.upload(&stream, &palette)?;
     let material_ids = profile.upload(&stream, &ids)?;
     drop((palette, ids));
@@ -566,6 +776,14 @@ fn render_configured(
             let chunk = jobs.min(tile);
             let primary = module.prepare_render(grid(chunk.min(workers)))?;
             let secondary = module.prepare_render(grid((chunk * s.split).min(workers)))?;
+            let constant = if specialize {
+                Some((
+                    module.prepare_render_constant(grid(chunk))?,
+                    module.prepare_resume_constant(grid(chunk * s.split))?,
+                ))
+            } else {
+                None
+            };
             let merge = module.prepare_merge_rays(grid(chunk))?;
             let update = module.prepare_adaptive_merge(grid(chunk))?;
             let mut launch = |start: u64,
@@ -581,6 +799,58 @@ fn render_configured(
                     &stream,
                     if child { "split_paths" } else { "camera_paths" },
                     || {
+                        if let Some((camera, split)) = &constant {
+                            if child {
+                                module.resume_constant(
+                                    &stream,
+                                    split,
+                                    &params,
+                                    &samples,
+                                    &attributes,
+                                    &material_ids,
+                                    &blocks,
+                                    &nodes,
+                                    &environment,
+                                    &aliases,
+                                    &areas,
+                                    &light_nodes,
+                                    &portals,
+                                    start,
+                                    base,
+                                    jobs / s.split,
+                                    active,
+                                    &queue,
+                                    partial,
+                                )?;
+                                return Ok(());
+                            }
+                            module.render_constant(
+                                &stream,
+                                camera,
+                                &params,
+                                &samples,
+                                history,
+                                &attributes,
+                                &material_ids,
+                                &blocks,
+                                &nodes,
+                                &environment,
+                                &aliases,
+                                &areas,
+                                &light_nodes,
+                                &portals,
+                                start,
+                                end,
+                                workers,
+                                base,
+                                jobs,
+                                active,
+                                &mut queue,
+                                partial,
+                                out,
+                            )?;
+                            return Ok(());
+                        }
                         module.render(
                             &stream,
                             if child { &secondary } else { &primary },

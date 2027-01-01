@@ -100,9 +100,9 @@ also save the timings, device, arguments, camera sample count and buffer sizes.
 cargo oxide run -- -i ../samples/rectlight.usda --spp 4 --split 4 --profile-json target/profile.json
 ```
 
-- CUDA events measure elapsed time on the render stream. Camera paths and split
-  continuations use the same CUDA kernel and appear separately in this report.
-  Calls count launches. One launch can process several samples or part of an image.
+- CUDA events measure elapsed time on the render stream. The report separates
+  camera paths from split continuations. Calls count launches. One launch can
+  process several samples or part of an image.
 - Host times cover selected stages, including allocation during uploads and
   image encoding during output. MiB counts transferred data. Render buffer
   sizes describe explicit allocations and exclude driver memory and JIT code.
@@ -127,9 +127,17 @@ For occupancy and hardware counters use Nsight Compute where the driver allows
 counter access. The built-in event profiler needs no counter permissions.
 
 ```bash
-/usr/local/cuda/bin/ncu --set basic --kernel-name render --launch-count 1 \
-  target/release/crust-gpu -i ../samples/rectlight.usda --spp 4
+/usr/local/cuda/bin/ncu --set basic --kernel-name resume_constant --launch-count 1 \
+  target/release/crust-gpu -i ../samples/cornellbox_guided.usda --spp 4 --split 4
 ```
+
+Constant-material scenes with analytic lights use `render_constant` for camera
+rays and `resume_constant` for queued split rays. The latter runs one path per
+lane and skips camera setup. Both compile out MaterialX evaluation. Scenes
+using MaterialX graphs, cutouts or geometry lights use `render` for both
+passes. Check the transport kernel printed by `--profile` before selecting
+an Nsight filter. Compare linear EXRs with a numerical tolerance because
+different kernel builds can round floating-point operations differently.
 
 ### Register pressure sweep
 
@@ -139,12 +147,13 @@ Cargo regenerate release PTX even when the release executable is up to date.
 
 ```bash
 touch src/main.rs
-cargo oxide build
-python3 tools/bench_registers.py --arch sm_86 --caps 192 128 96 80
+cargo oxide build --arch sm_86
+python3 tools/bench_registers.py --kernel resume_constant --arch sm_86 --caps 192 128 96 80
 ```
 
 The script assembles the default kernel and temporary copies with a register
-limit on `render`. It checks the allocated count and prints a Markdown table.
+limit on the selected kernel (default `render`). It checks the allocated count
+and prints a Markdown table.
 Stack bytes refer to the entry point. Spill bytes sum the static compiler
 reports for the entry and its device functions. These counts do not measure
 runtime traffic or predict elapsed time. The executable stays unchanged.

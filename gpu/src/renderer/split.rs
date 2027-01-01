@@ -48,6 +48,12 @@ pub(super) struct Branches {
 }
 
 impl Branches {
+    pub const NONE: Self = Self {
+        slots: core::ptr::null_mut(),
+        stride: 0,
+        count: 1,
+    };
+
     /// SAFETY: for count > 1, the caller owns the entries at offsets
     /// j * stride from slots for every j in 0..count for this launch.
     #[inline]
@@ -177,6 +183,56 @@ mod tests {
                     );
                     Ok(false)
                 })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_constant_and_general_kernels_agree() -> Result<()> {
+        use crate::renderer::render_configured;
+        let mut scene = crate::scene::load_full(
+            std::path::Path::new("../samples/cornellbox_guided.usda"),
+            128,
+        )?;
+        let mut s = scene.settings;
+        s.width = 35;
+        s.height = 21;
+        s.samples = 11;
+        for split in [1, 4] {
+            s.split = split;
+            let mut reference = Vec::new();
+            // Reserve a graph slot to force the general path without changing materials.
+            for peak in [1, 0] {
+                scene.atlas.peak = peak;
+                render_configured(
+                    s,
+                    &scene.objects,
+                    &scene.sky,
+                    &scene.atlas,
+                    &scene.lights,
+                    &scene.portals,
+                    Builder::Msah,
+                    false,
+                    Default::default(),
+                    &Default::default(),
+                    |pixels, n, _, _| {
+                        if peak == 1 {
+                            reference.extend_from_slice(pixels);
+                        } else {
+                            for (i, (p, r)) in pixels.iter().zip(&reference).enumerate() {
+                                for direct in [true, false] {
+                                    let delta = p.average(n, direct) - r.average(n, direct);
+                                    assert!(
+                                        delta.length_squared() < 1e-8,
+                                        "split {split} pixel {i}: {delta:?}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(false)
+                    },
+                )?;
             }
         }
         Ok(())
