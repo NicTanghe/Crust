@@ -294,9 +294,13 @@ impl Atlas {
             };
             let offset = self.values.len();
             if !matches!(kind, LAYER | ADD | EMPTY) {
-                if offset + count > 512 * 1024 * 1024 / size_of::<Param>() {
-                    return Err("MaterialX atlas exceeds 512 MiB. Lower --bake-size".into());
+                if count > u32::MAX as usize - offset {
+                    return Err(
+                        "MaterialX atlas exceeds 32-bit parameter offsets. Lower --bake-size"
+                            .into(),
+                    );
                 }
+                self.values.try_reserve(count)?;
                 active.push((i, offset));
                 self.values
                     .resize(offset + count, parameter(&Closure::Empty, &[])?);

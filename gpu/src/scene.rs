@@ -77,7 +77,13 @@ pub struct Scene {
 
 pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
     let mut atlas = Atlas::default();
-    let scene = snapshot::from_usd(path, &crust_assets::FileAssets::new())?;
+    // The CPU asset loader defaults to reducing tiles before we see them.
+    // Use native resolution on the GPU unless the caller chose a smaller edge.
+    let mut config = crust_core::config().clone();
+    if std::env::var_os("CRUST_TEX_MAX").is_none() {
+        config.tex_max = std::num::NonZeroUsize::MAX;
+    }
+    let scene = snapshot::from_usd(path, &crust_assets::FileAssets::with_config(config))?;
     let (width, height) = scene.settings.get_dimensions();
     let samples = scene.settings.samples_per_pixel();
     let depth = scene.settings.max_depth();

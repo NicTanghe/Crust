@@ -202,6 +202,7 @@ mod tests {
                 false,
                 Policy::default(),
                 &Default::default(),
+                Default::default(),
                 |pixels, _, _, _| {
                     reference.extend_from_slice(pixels);
                     Ok(false)
@@ -219,6 +220,7 @@ mod tests {
                 true,
                 policy,
                 &Default::default(),
+                Default::default(),
                 |pixels, n, counts, done| {
                     frames.push(n);
                     assert!(!done);
@@ -258,6 +260,7 @@ mod tests {
             false,
             policy,
             &Default::default(),
+            Default::default(),
             |_, n, counts, done| {
                 assert!(done);
                 assert_eq!(n, 13);

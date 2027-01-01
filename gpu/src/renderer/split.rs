@@ -297,7 +297,10 @@ mod tests {
     }
 
     fn compare_transport_kernels(name: &str, peak: u32) -> Result<()> {
-        use crate::renderer::{mtlx, render_configured};
+        use crate::renderer::{
+            mtlx, render_configured,
+            tuning::{Mode, Request},
+        };
         let path = format!("../samples/{name}.usda");
         let mut scene = crate::scene::load_full(std::path::Path::new(&path), 128)?;
         assert_eq!(scene.atlas.peak, peak);
@@ -312,7 +315,13 @@ mod tests {
             s.split = split;
             let mut reference = Vec::new();
             // Inflate only the reported peak to force the same graph through render.
-            for general in [true, false] {
+            let cases = [
+                (true, Mode::Auto),
+                (false, Mode::Auto),
+                (false, Mode::Default),
+                (false, Mode::TwoBlocks),
+            ];
+            for &(general, mode) in &cases[..if peak == 0 { 2 } else { 4 }] {
                 scene.atlas.peak = if general {
                     mtlx::COMPACT as u32 + 1
                 } else {
@@ -329,6 +338,7 @@ mod tests {
                     false,
                     Default::default(),
                     &Default::default(),
+                    Request { scene: None, mode },
                     |pixels, n, _, _| {
                         if general {
                             reference.extend_from_slice(pixels);

@@ -30,6 +30,7 @@ pub(crate) mod roulette;
 pub(crate) mod sampler;
 mod split;
 mod transport;
+mod tuning;
 pub(crate) use split::MAX_SPLIT;
 use split::{Branches, Pending};
 #[cfg(test)]
@@ -38,6 +39,8 @@ pub(crate) use transport::{BSDF, LIGHT, MIS, Settings, Surface};
 #[cfg(test)]
 use transport::{EPS, random};
 use transport::{Pixel, Sum};
+use tuning::Kernel;
+pub(crate) use tuning::Mode as MtlxMode;
 
 struct World<'a> {
     nodes: &'a [Node],
@@ -389,6 +392,79 @@ mod kernels {
     }
 
     #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn render_mtlx_128(
+        params: &[Settings],
+        samples: &[u32],
+        history: &[Stats],
+        materials: &[Material],
+        material_ids: &[u32],
+        blocks: &[Block],
+        nodes: &[Node],
+        sky: &[Vec3],
+        aliases: &[Alias],
+        areas: &[Light],
+        light_nodes: &[LightNode],
+        portals: &[Portal],
+        charts: &[Chart],
+        graph: &[GraphNode],
+        values: &[Param],
+        code: &[Instruction],
+        tiles: &[Tile],
+        texels: &[Value],
+        start: u64,
+        end: u64,
+        workers: u32,
+        base: u32,
+        jobs: u32,
+        resuming: u32,
+        active: &[u32],
+        queue: DisjointSlice<u32>,
+        partial: DisjointSlice<Pixel>,
+        output: DisjointSlice<Sum>,
+    ) {
+        let lane = thread::index_1d().get() as u32;
+        if lane >= workers {
+            return;
+        }
+        trace_jobs::<true, { mtlx::COMPACT }>(
+            lane,
+            params,
+            samples,
+            history,
+            materials,
+            material_ids,
+            blocks,
+            nodes,
+            sky,
+            aliases,
+            areas,
+            light_nodes,
+            portals,
+            start,
+            end,
+            workers,
+            base,
+            jobs,
+            resuming,
+            active,
+            queue,
+            partial,
+            output,
+            Maps {
+                charts,
+                nodes: graph,
+                values,
+                code,
+                tiles,
+                texels,
+                ..Maps::default()
+            },
+        );
+    }
+
+    #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn render(
@@ -657,6 +733,7 @@ fn render_lit(
         live,
         Policy::default(),
         &Profile::default(),
+        Default::default(),
         |pixels, n, _, _| frame(pixels, n),
     )
 }
@@ -672,6 +749,7 @@ fn render_configured(
     live: bool,
     policy: Policy,
     profile: &Profile,
+    tuning: tuning::Request<'_>,
     frame: impl FnMut(&[Sum], u64, &[u64], bool) -> Result<bool>,
 ) -> Result<()> {
     if !portals.is_empty() && s.sky_width == 0 {
@@ -684,6 +762,7 @@ fn render_configured(
         s.split = 1;
     }
     let t = profile.stamp();
+    let scene_counts = [objects.len(), areas.len(), portals.len()];
     let constant_lights = areas.iter().all(|light| light.kind == 0);
     let light_nodes = lights::build(areas);
     let host_aliases = environment::build(&mut s, sky)?;
@@ -705,7 +784,6 @@ fn render_configured(
     let terms = profile.upload(&stream, &atlas.terms)?;
     let charts = profile.upload(&stream, &atlas.charts)?;
     let graph = profile.upload(&stream, &atlas.nodes)?;
-    let values = profile.upload(&stream, &atlas.values)?;
     let cells = profile.upload(&stream, &atlas.cells)?;
     let code = profile.upload(&stream, &atlas.code)?;
 
@@ -744,18 +822,6 @@ fn render_configured(
         && atlas.charts.is_empty()
         && atlas.peak == 0
         && palette.iter().all(|m| m.kind < mtlx::GRAPH);
-    if profile.enabled() {
-        println!(
-            "Transport kernel | {}",
-            if specialize {
-                "render_constant"
-            } else if compact {
-                "render_mtlx"
-            } else {
-                "render"
-            }
-        );
-    }
     let attributes = profile.upload(&stream, &palette)?;
     let material_ids = profile.upload(&stream, &ids)?;
     drop((palette, ids));
@@ -766,39 +832,6 @@ fn render_configured(
     let t = profile.stamp();
     let module = unsafe { kernels::load(&ctx)? };
     profile.finish("module_load", t, 0);
-    let config = crust_core::config();
-    let (texels, tiles) = mtlx::filter::upload(
-        &stream,
-        &module,
-        &atlas.texels,
-        &atlas.tiles,
-        config.tex_mip && config.ray_cones,
-        profile,
-    )?;
-    profile.collect()?;
-    if profile.enabled() {
-        profile.buffers(
-            "scene",
-            params.num_bytes()
-                + samples.num_bytes()
-                + terms.num_bytes()
-                + charts.num_bytes()
-                + graph.num_bytes()
-                + values.num_bytes()
-                + cells.num_bytes()
-                + code.num_bytes()
-                + areas.num_bytes()
-                + light_nodes.num_bytes()
-                + portals.num_bytes()
-                + aliases.num_bytes()
-                + environment.num_bytes()
-                + nodes.num_bytes()
-                + blocks.num_bytes()
-                + attributes.num_bytes()
-                + material_ids.num_bytes(),
-        );
-        profile.buffers("textures", texels.num_bytes() + tiles.num_bytes());
-    }
     let overflow = atlas.peak.saturating_sub(mtlx::LOCAL);
     // Keep both the continuation queue and MaterialX scratch bounded.
     let adaptive = policy.threshold > 0.;
@@ -838,7 +871,153 @@ fn render_configured(
     );
     profile.buffers("material_scratch", scratch.num_bytes());
     profile.buffers("statistics", stats.num_bytes());
+    // Scene, queue and scratch allocations are now reflected in free VRAM.
+    // progressive() still needs the accumulation buffer, active tiles and flags.
+    let tile_count = if track {
+        adaptive::tile_count(s.width, s.height) as usize
+    } else {
+        0
+    };
+    let frame_bytes = count as usize * size_of::<Sum>()
+        + (tile_count + tile_count.div_ceil(8)) * size_of::<u32>();
+    let config = crust_core::config();
+    let (texels, tiles) = mtlx::filter::upload(
+        &stream,
+        &module,
+        atlas,
+        config.tex_mip && config.ray_cones,
+        frame_bytes,
+        profile,
+    )?;
+    let values = profile.upload(&stream, &atlas.values)?;
+    profile.collect()?;
+    if profile.enabled() {
+        profile.buffers(
+            "scene",
+            params.num_bytes()
+                + samples.num_bytes()
+                + terms.num_bytes()
+                + charts.num_bytes()
+                + graph.num_bytes()
+                + values.num_bytes()
+                + cells.num_bytes()
+                + code.num_bytes()
+                + areas.num_bytes()
+                + light_nodes.num_bytes()
+                + portals.num_bytes()
+                + aliases.num_bytes()
+                + environment.num_bytes()
+                + nodes.num_bytes()
+                + blocks.num_bytes()
+                + attributes.num_bytes()
+                + material_ids.num_bytes(),
+        );
+        profile.buffers("textures", texels.num_bytes() + tiles.num_bytes());
+    }
     let grid = |n: u32| LaunchConfig1D::new(n.div_ceil(BLOCK_SIZE), BLOCK_SIZE, 0);
+    // Keep both launch bounds on the same transport implementation and ABI.
+    macro_rules! compact_launch {
+        ($entry:ident, $prepared:expr, $history:expr, $start:expr, $end:expr,
+         $base:expr, $jobs:expr, $child:expr, $active:expr, $partial:expr, $out:expr) => {
+            module.$entry(
+                &stream,
+                $prepared,
+                &params,
+                &samples,
+                $history,
+                &attributes,
+                &material_ids,
+                &blocks,
+                &nodes,
+                &environment,
+                &aliases,
+                &areas,
+                &light_nodes,
+                &portals,
+                &charts,
+                &graph,
+                &values,
+                &code,
+                &tiles,
+                &texels,
+                $start,
+                $end,
+                workers,
+                $base,
+                $jobs,
+                $child as u32,
+                $active,
+                &mut queue,
+                $partial,
+                $out,
+            )?
+        };
+    }
+    let choice = if compact {
+        // Nonempty active lists route camera and continuation results into
+        // scratch. Probes reuse the queue before the first real camera pass.
+        let mut unused = DeviceBuffer::<Sum>::zeroed(&stream, 0)?;
+        Some(tuning::select(
+            tuning,
+            &stream,
+            profile,
+            s,
+            builder,
+            atlas,
+            scene_counts,
+            track,
+            tile,
+            |variant, sample, ids, scratch| {
+                let pixels = ids.len() as u32 * 4;
+                for child in [false, true] {
+                    if child && s.split == 1 {
+                        break;
+                    }
+                    let n = if child { pixels * s.split } else { pixels };
+                    match variant {
+                        Kernel::Default => compact_launch!(
+                            render_mtlx,
+                            &module.prepare_render_mtlx(grid(n))?,
+                            &stats,
+                            sample,
+                            sample + 1,
+                            0,
+                            n,
+                            child,
+                            ids,
+                            &mut *scratch,
+                            &mut unused
+                        ),
+                        Kernel::TwoBlocks => compact_launch!(
+                            render_mtlx_128,
+                            &module.prepare_render_mtlx_128(grid(n))?,
+                            &stats,
+                            sample,
+                            sample + 1,
+                            0,
+                            n,
+                            child,
+                            ids,
+                            &mut *scratch,
+                            &mut unused
+                        ),
+                    }
+                }
+                Ok(())
+            },
+        )?)
+    } else {
+        None
+    };
+    if profile.enabled() {
+        let kernel = if specialize {
+            "render_constant"
+        } else {
+            choice.map_or("render", Kernel::name)
+        };
+        profile.transport(kernel);
+        println!("Transport kernel | {kernel}");
+    }
     progressive(
         s,
         &stream,
@@ -855,7 +1034,15 @@ fn render_configured(
             let chunk = jobs.min(tile);
             let primary = module.prepare_render(grid(chunk.min(workers)))?;
             let secondary = module.prepare_render(grid((chunk * s.split).min(workers)))?;
-            let mtlx = if compact {
+            let mtlx_128 = if choice == Some(Kernel::TwoBlocks) {
+                Some((
+                    module.prepare_render_mtlx_128(grid(chunk))?,
+                    module.prepare_render_mtlx_128(grid(chunk * s.split))?,
+                ))
+            } else {
+                None
+            };
+            let mtlx = if choice == Some(Kernel::Default) {
                 Some((
                     module.prepare_render_mtlx(grid(chunk))?,
                     module.prepare_render_mtlx(grid(chunk * s.split))?,
@@ -939,38 +1126,35 @@ fn render_configured(
                             return Ok(());
                         }
                         if let Some((primary, secondary)) = &mtlx {
-                            module.render_mtlx(
-                                &stream,
+                            compact_launch!(
+                                render_mtlx,
                                 if child { secondary } else { primary },
-                                &params,
-                                &samples,
                                 history,
-                                &attributes,
-                                &material_ids,
-                                &blocks,
-                                &nodes,
-                                &environment,
-                                &aliases,
-                                &areas,
-                                &light_nodes,
-                                &portals,
-                                &charts,
-                                &graph,
-                                &values,
-                                &code,
-                                &tiles,
-                                &texels,
                                 start,
                                 end,
-                                workers,
                                 base,
                                 jobs,
-                                child as u32,
+                                child,
                                 active,
-                                &mut queue,
                                 partial,
-                                out,
-                            )?;
+                                out
+                            );
+                            return Ok(());
+                        }
+                        if let Some((primary, secondary)) = &mtlx_128 {
+                            compact_launch!(
+                                render_mtlx_128,
+                                if child { secondary } else { primary },
+                                history,
+                                start,
+                                end,
+                                base,
+                                jobs,
+                                child,
+                                active,
+                                partial,
+                                out
+                            );
                             return Ok(());
                         }
                         module.render(
@@ -1199,6 +1383,7 @@ pub fn run(
     aov: u32,
     bake_size: u32,
     portals: &[Portal],
+    mode: MtlxMode,
 ) -> Result<()> {
     let profile = Profile::new(profiling);
     let output = output.map(output::Output::parse).transpose()?;
@@ -1305,6 +1490,10 @@ pub fn run(
         preview,
         policy,
         &profile,
+        tuning::Request {
+            scene: Some(path),
+            mode,
+        },
         |pixels, samples, counts, done| {
             let divisor = |i: usize| {
                 if counts.is_empty() {

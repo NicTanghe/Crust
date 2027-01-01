@@ -31,6 +31,7 @@ struct Pair {
 #[derive(Default)]
 struct State {
     device: String,
+    transport: &'static str,
     host: Metrics,
     kernels: Metrics,
     pool: Vec<Pair>,
@@ -64,6 +65,10 @@ impl Profile {
             self.state.borrow_mut().device = format!("{} (sm_{major}{minor})", ctx.device_name()?);
         }
         Ok(())
+    }
+
+    pub fn transport(&self, name: &'static str) {
+        self.state.borrow_mut().transport = name;
     }
 
     pub fn stamp(&self) -> Option<Instant> {
@@ -191,7 +196,7 @@ impl Profile {
         );
         if let Some(path) = path {
             let data = json!({
-                "scene":scene,"device":state.device,"width":width,"height":height,
+                "transport_kernel":state.transport,"scene":scene,"device":state.device,"width":width,"height":height,
                 "args":std::env::args().skip(1).collect::<Vec<_>>(),
                 "target_spp":settings.samples,"max_depth":settings.depth,"sampler":sampler,
                 "adaptive_threshold":policy.threshold,"min_spp":policy.min,
@@ -250,6 +255,7 @@ mod tests {
                 false,
                 Default::default(),
                 profile,
+                Default::default(),
                 |pixels, n, _, _| {
                     image.extend(pixels.iter().map(|p| {
                         let c = p.average(n, false);

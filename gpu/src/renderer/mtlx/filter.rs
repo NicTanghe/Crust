@@ -1,5 +1,5 @@
 //! Linear-light mip construction and footprint filtering for MaterialX images.
-use super::{Chart, Maps, Tile, Value, Vec3};
+use super::{Atlas, Chart, Maps, Tile, Value, Vec3};
 use crate::Result;
 use crate::{BLOCK_SIZE, renderer::kernels};
 use cuda_core::LaunchConfig1D;
@@ -18,38 +18,86 @@ impl Tile {
     }
 }
 
+// Validate the full chain on the host before Tile::smaller uses u32 offsets
+// on the GPU. Each tile's level zero already lives in the contiguous prefix.
+fn mip_layout(base: usize, layout: &mut [Tile]) -> Result<u32> {
+    let mut count = u32::try_from(base)?;
+    for tile in layout {
+        tile.next = count;
+        let (mut w, mut h) = (tile.width, tile.height);
+        while w > 1 || h > 1 {
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+            count = w
+                .checked_mul(h)
+                .and_then(|n| count.checked_add(n))
+                .ok_or("Mipmaps exceed 32-bit texel offsets. Lower CRUST_TEX_MAX")?;
+        }
+    }
+    Ok(count)
+}
+
+fn texture_budget(free: usize, pending: usize) -> usize {
+    // Leave room for the display and driver after reserving the frame buffers.
+    let available = free.saturating_sub(pending);
+    available - available / 50
+}
+
+fn check_vram(stream: &CudaStream, required: usize, pending: usize) -> Result<()> {
+    stream.context().bind_to_thread()?;
+    let (mut free, mut total) = (0usize, 0usize);
+    // SAFETY: the stream's context is current and both size_t outputs are writable.
+    let status = unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
+    if status != 0 {
+        return Err(format!("cuMemGetInfo failed with CUDA status {status}").into());
+    }
+    let budget = texture_budget(free, pending);
+    let mib = |n: usize| n as f64 / 1048576.;
+    if required > budget {
+        return Err(format!(
+            "MaterialX needs {:.1} MiB, {:.1} MiB available after reserving frame buffers and 2% headroom. Reduce CRUST_TEX_MAX or --bake-size",
+            mib(required), mib(budget)
+        ).into());
+    }
+    println!(
+        "MaterialX VRAM | {:.1} MiB required | {:.1} MiB available | {:.1} MiB total",
+        mib(required),
+        mib(budget),
+        mib(total)
+    );
+    Ok(())
+}
+
 /// Keep level zero contiguous for a single upload. Append each tile's
 /// reductions in order so all launches can share the render stream.
 pub(crate) fn upload(
     stream: &CudaStream,
     module: &kernels::LoadedModule,
-    base: &[Value],
-    tiles: &[Tile],
+    atlas: &Atlas,
     enabled: bool,
+    frame_bytes: usize,
     profile: &crate::renderer::profile::Profile,
 ) -> Result<(DeviceBuffer<Value>, DeviceBuffer<Tile>)> {
+    let base = atlas.texels.as_slice();
+    let tiles = atlas.tiles.as_slice();
+    let mut layout = tiles.to_vec();
+    let count = if enabled {
+        mip_layout(base.len(), &mut layout)? as usize
+    } else {
+        base.len()
+    };
+    let required =
+        size_of_val(atlas.values.as_slice()) + count * size_of::<Value>() + size_of_val(tiles);
+    if required > 0 {
+        check_vram(stream, required, frame_bytes)?;
+    }
     if !enabled || base.is_empty() {
         return Ok((
             profile.upload(stream, base)?,
             profile.upload(stream, tiles)?,
         ));
     }
-    let mut layout = tiles.to_vec();
-    let mut count = base.len() as u32;
-    for tile in &mut layout {
-        tile.next = count;
-        let mut src = *tile;
-        while src.width > 1 || src.height > 1 {
-            src = src.smaller();
-            count = src.next;
-            if count as usize > 512 * 1024 * 1024 / size_of::<Value>() {
-                return Err(
-                    "CUDA textures including mipmaps exceed 512 MiB. Lower CRUST_TEX_MAX".into(),
-                );
-            }
-        }
-    }
-    let data = DeviceBuffer::<Value>::zeroed(stream, count as usize)?;
+    let data = DeviceBuffer::<Value>::zeroed(stream, count)?;
     let region = |start: u32, len: u32| -> Result<DeviceBuffer<Value>> {
         let bytes = size_of::<Value>();
         let storage = data
@@ -259,6 +307,27 @@ mod tests {
     use cuda_core::CudaContext;
 
     #[test]
+    fn large_atlas_uses_available_vram_and_checks_offsets() {
+        let mut tiles = [Tile {
+            number: 1001,
+            width: 4096,
+            height: 4096,
+            offset: 0,
+            next: 0,
+        }; 5];
+        let base = 5 * 4096 * 4096;
+        let count = mip_layout(base, &mut tiles).unwrap();
+        assert_eq!(count, 111_848_105);
+        assert_eq!(tiles[0].next, base as u32);
+        assert!(mip_layout(u32::MAX as usize - 1, &mut tiles).is_err());
+        let mib = 1024 * 1024;
+        let needed = count as usize * size_of::<Value>();
+        assert!(needed < texture_budget(2048 * mib, 128 * mib));
+        assert!(needed > texture_budget(2048 * mib, 512 * mib));
+        assert_eq!(texture_budget(10, 11), 0);
+    }
+
+    #[test]
     fn cuda_odd_tiles_keep_independent_linear_averages() -> Result<()> {
         let ctx = CudaContext::new(0)?;
         let stream = ctx.default_stream();
@@ -281,7 +350,12 @@ mod tests {
                 pixels.push(Value([j as f32, i as f32, 2., (j == 0) as u32 as f32]));
             }
         }
-        let (data, desc) = upload(&stream, &module, &pixels, &tiles, true, &Default::default())?;
+        let atlas = Atlas {
+            texels: pixels,
+            tiles,
+            ..Atlas::default()
+        };
+        let (data, desc) = upload(&stream, &module, &atlas, true, 0, &Default::default())?;
         let values = data.to_host_vec(&stream)?;
         for (i, tile) in desc.to_host_vec(&stream)?.into_iter().enumerate() {
             let count = (tile.width * tile.height) as f32;

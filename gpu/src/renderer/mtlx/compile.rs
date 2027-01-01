@@ -59,8 +59,8 @@ impl Atlas {
         let start = self.tiles.len() as u32;
         for (number, width, height) in tex.0.image_tiles() {
             let count = width.checked_mul(height).ok_or("Texture size overflow")?;
-            if count == 0 || count > 512 * 1024 * 1024 / size_of::<Value>() - self.texels.len() {
-                return Err("Invalid texture dimensions or CUDA textures exceed 512 MiB. Lower CRUST_TEX_MAX".into());
+            if count == 0 || count > u32::MAX as usize - self.texels.len() {
+                return Err("Invalid tile size or texture atlas exceeds 32-bit texel offsets. Set CRUST_TEX_MAX to a smaller edge".into());
             }
             let tile = number.saturating_sub(1001);
             let offset = self.texels.len() as u32;

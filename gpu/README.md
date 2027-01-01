@@ -136,12 +136,43 @@ rays and `resume_constant` for queued split rays. The latter runs one path per
 lane and skips camera setup. Both compile out MaterialX evaluation.
 
 Opaque MaterialX scenes with analytic lights and at most four live graph
-values use `render_mtlx` for both passes. The limit counts simultaneous
+values use either `render_mtlx` or `render_mtlx_128` for both passes. The limit counts simultaneous
 values after slot allocation, so a longer program can still qualify.
 Cutouts, geometry lights and larger graphs use the general `render` kernel.
 Check the transport kernel printed by `--profile` before selecting
 an Nsight filter. Compare linear EXRs with a numerical tolerance because
 different kernel builds can round floating-point operations differently.
+
+### Automatic MaterialX kernel selection
+
+For eligible scenes, `--mtlx-kernel auto` selects the launch bounds once before
+the first frame. The original kernel uses 256 threads per block. The second
+requests at least two resident blocks per multiprocessor. On the RTX 3070
+these compiled to 255 and 128 registers per thread. Allocation can vary by GPU.
+See the [texture and register benchmark](reports/materialx-registers.md).
+
+On a cache miss the renderer warms both kernels, then times three pairs of
+camera and optional continuation launches on the same distributed 2×2 tiles.
+It chooses the two-block variant when the median time ratio is below 0.97.
+Probes use separate result storage and never enter accumulation, adaptive
+statistics or reported sample counts. Frames smaller than four pixels use
+the original kernel. The profiler records the selected `transport_kernel`
+and reports tuning separately as host time under `mtlx_tuning`.
+
+Choices are stored under `$XDG_CACHE_HOME/crust/mtlx` or `~/.cache/crust/mtlx`.
+The key includes the scene path and modification time, executable timestamp,
+GPU model and ordinal, camera, transport settings and graph sizes. Changing
+referenced layers or textures in place may leave the key unchanged. Use
+`--mtlx-kernel retune` to refresh it. An unwritable cache only disables reuse.
+
+Use `--mtlx-kernel default` or `--mtlx-kernel 128` to bypass tuning and its
+cache for comparisons and Nsight captures. The switches only affect compact
+MaterialX scenes. For example, from `gpu/` run
+
+```fish
+cargo oxide run -- -i ../samples/materialx_basic.usda --split 4 --profile --mtlx-kernel retune
+cargo oxide run -- -i ../samples/materialx_basic.usda --split 4 --profile
+```
 
 ### Register pressure sweep
 
@@ -153,6 +184,7 @@ Cargo regenerate release PTX even when the release executable is up to date.
 touch src/main.rs
 cargo oxide build --arch sm_86
 python3 tools/bench_registers.py --kernel resume_constant --arch sm_86 --caps 192 128 96 80
+python3 tools/bench_registers.py --kernel render_mtlx --arch sm_86 --caps 128 80 --occupancy
 ```
 
 The script assembles the default kernel and temporary copies with a register
@@ -164,6 +196,13 @@ reports for the entry and its device functions. These counts do not measure
 runtime traffic or predict elapsed time. The executable stays unchanged.
 Benchmark a compiled candidate against the baseline and compare linear EXR
 pixels before adopting a limit.
+
+On Linux, `--occupancy` loads each temporary cubin on CUDA device 0 using
+the NVIDIA driver. Use the device's native architecture. The extra columns
+report the maximum resident blocks per SM and theoretical occupancy for
+the compiled block size with zero dynamic shared memory. Use Nsight Compute
+to measure achieved occupancy during rendering. Without this flag the
+sweep stays offline.
 
 ## MaterialX and render passes
 
@@ -205,8 +244,8 @@ controls physical registers.
 Unsupported operations such as cell noise or height-to-normal
 can use the [UV baker](src/renderer/mtlx/bake.rs) if independent of world-space
 inputs. The importer logs this fallback and rejects incompatible dynamic graphs.
-Only the fallback uses `--bake-size` (2–4096 texels per tile edge, default 128)
-and the separate 512 MiB parameter atlas limit.
+Only the fallback uses `--bake-size` (2–4096 texels per tile edge, default 128).
+Its parameters share the available VRAM with native textures.
 
 Supported combinations include mix, add, multiply and approximate dielectric
 layers over diffuse or metal. Diffuse models include EON, Oren–Nayar and
@@ -331,8 +370,19 @@ CRUST_TEX_MIP=0 cargo oxide run -- -i ../samples/materialx_filter.usda --aov alb
 At scene upload a [CUDA kernel](src/renderer/mtlx/filter.rs) builds a
 linear RGBA mip pyramid down to 1×1 for each native image tile. Each level
 uses area-weighted box filtering, including odd and single-pixel axes.
-The 512 MiB device texture budget includes all levels. Lower
-`CRUST_TEX_MAX` for large preloaded assets. On-demand GPU streaming is pending.
+The GPU importer preserves native texture sizes by default. To limit the
+preloaded tile edge for a render, set `CRUST_TEX_MAX` explicitly. For example,
+`env CRUST_TEX_MAX=2048 cargo oxide run -- -i scene.usda` limits tiles to 2K.
+The CPU renderer retains its own default.
+
+After allocating geometry and path queues, Crust checks free memory on the
+current CUDA device. It reserves the accumulation buffer and tile lists,
+then leaves 2% of the remainder for the driver and desktop. The MaterialX
+budget covers texture data, mipmaps, tile descriptors and baked parameters.
+Five 4096×4096 RGBA32F tiles with mipmaps need about 1.67 GiB. If the scene
+exceeds the budget, the error shows required and available memory. Lower
+`CRUST_TEX_MAX` for images or `--bake-size` for the UV fallback. Textures
+must also fit in host RAM during import. On-demand GPU streaming is pending.
 
 A ray cone grows from the camera pixel and widens with surface roughness
 and diffuse bounces. The renderer projects it onto triangle or sphere UVs.

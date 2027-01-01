@@ -25,6 +25,7 @@ fn main() -> Result<()> {
     let mut split = None;
     let mut bounded = None;
     let mut aov = None;
+    let mut mtlx_kernel = None;
     let mut bake = None;
     let mut builder = None;
     while let Some(arg) = args.next() {
@@ -107,6 +108,16 @@ fn main() -> Result<()> {
                         ),
                     })
             }
+            "--mtlx-kernel" => {
+                use renderer::MtlxMode;
+                mtlx_kernel = Some(match args.next().as_deref() {
+                    Some("auto") => MtlxMode::Auto,
+                    Some("retune") => MtlxMode::Retune,
+                    Some("default") => MtlxMode::Default,
+                    Some("128") => MtlxMode::TwoBlocks,
+                    _ => return Err("--mtlx-kernel expects auto, retune, default or 128".into()),
+                });
+            }
             "--bake-size" => {
                 let n = args.next().ok_or("missing bake size")?.parse::<u32>()?;
                 if !(2..=4096).contains(&n) {
@@ -135,7 +146,7 @@ fn main() -> Result<()> {
             "-o" | "--output" => output = Some(args.next().ok_or("missing PNG or EXR path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--profile] [--profile-json timings.json] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--rr off|throughput|variance] [--rr-depth N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png|image.exr]\nPreview continues until closed. --spp sets the snapshot or headless render count.\nRussian roulette defaults to off for max depth 1–8 and throughput after 8 bounces for max depth 9+.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--profile] [--profile-json timings.json] [--mtlx-kernel auto|retune|default|128] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--rr off|throughput|variance] [--rr-depth N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png|image.exr]\nPreview continues until closed. --spp sets the snapshot or headless render count.\nRussian roulette defaults to off for max depth 1–8 and throughput after 8 bounces for max depth 9+.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
@@ -162,6 +173,7 @@ fn main() -> Result<()> {
             aov.unwrap_or(0),
             bake.unwrap_or(128),
             &portals,
+            mtlx_kernel.unwrap_or_default(),
         ),
         _ if profile => Err("--profile and --profile-json require -i".into()),
         _ if rr.is_some() || rr_depth.is_some() => Err("--rr and --rr-depth require -i".into()),
