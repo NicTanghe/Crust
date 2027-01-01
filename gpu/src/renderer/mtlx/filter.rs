@@ -1,4 +1,5 @@
 //! Linear-light mip construction and footprint filtering for MaterialX images.
+use super::resident::{self, Source};
 use super::{Atlas, Chart, Maps, Tile, Value, Vec3};
 use crate::Result;
 use crate::{BLOCK_SIZE, renderer::kernels};
@@ -11,13 +12,19 @@ const FLOAT: u32 = 0;
 const HALF: u32 = 1;
 const BYTE: u32 = 2;
 const TABLE: u32 = 3;
+const Y8: u32 = 4;
+const YA8: u32 = 5;
+const Y16: u32 = 6;
+const YA16: u32 = 7;
 const LUT_SLOTS: u32 = 64;
 
 #[inline]
 fn slots(texels: u32, format: u32) -> u32 {
     match format {
         HALF => texels.div_ceil(2),
-        BYTE => texels.div_ceil(4),
+        BYTE | YA16 => texels.div_ceil(4),
+        Y8 => texels.div_ceil(16),
+        YA8 | Y16 => texels.div_ceil(8),
         TABLE => LUT_SLOTS + texels.div_ceil(4),
         _ => texels,
     }
@@ -65,6 +72,26 @@ fn fetch(data: &[Value], offset: u32, format: u32, i: u32) -> Value {
         let (b, a) = cuda_device::convert::cvt_f32x2_f16x2(words[p + 1]);
         return Value([r, g, b, a]);
     }
+    if format >= Y8 {
+        if format == YA16 {
+            let (y, a) = cuda_device::convert::cvt_f32x2_f16x2(words[start + i as usize]);
+            return Value([y, y, y, a]);
+        }
+        let shift = if format == Y8 { 2 } else { 1 };
+        let bits =
+            words[start + (i >> shift) as usize] >> ((i & ((1 << shift) - 1)) * (32 >> shift));
+        let y = if format == Y16 {
+            cuda_device::convert::cvt_f32_f16x2_lo(bits)
+        } else {
+            (bits & 255) as f32 / 255.
+        };
+        let a = if format == YA8 {
+            ((bits >> 8) & 255) as f32 / 255.
+        } else {
+            1.
+        };
+        return Value([y, y, y, a]);
+    }
     let table = format == TABLE;
     let bits = words[start + if table { 256 } else { 0 } + i as usize];
     let (r, g, b, a) = (
@@ -87,9 +114,12 @@ fn fetch(data: &[Value], offset: u32, format: u32, i: u32) -> Value {
 
 // Validate the full chain on the host before Tile::smaller uses u32 offsets
 // on the GPU. Each tile's level zero already lives in the contiguous prefix.
-fn mip_layout(base: usize, layout: &mut [Tile]) -> Result<u32> {
+fn mip_layout(base: usize, layout: &mut [Tile], sources: &[Source]) -> Result<u32> {
     let mut count = u32::try_from(base)?;
-    for tile in layout {
+    for (tile, source) in layout.iter_mut().zip(sources) {
+        if matches!(source, Source::Alias(_)) {
+            continue;
+        }
         tile.next = count;
         let (mut w, mut h) = (tile.width, tile.height);
         while w > 1 || h > 1 {
@@ -154,6 +184,42 @@ fn compatible_chain(texture: &crust_core::TextureRef, mut tile: Tile) -> bool {
     true
 }
 
+// Each row batch is copied as bytes, so widths and clipped mip tails need
+// no padding inside a level. Only the next level starts on a slot boundary.
+fn pack_rows(format: u32, rows: &[[f32; 4]], bytes: &mut Vec<u8>) -> Result<usize> {
+    use exr::prelude::f16;
+    let stride = match format {
+        Y8 => 1,
+        YA8 | Y16 => 2,
+        YA16 | BYTE => 4,
+        HALF => 8,
+        _ => return Err("invalid packed texture format".into()),
+    };
+    bytes.clear();
+    bytes.reserve(rows.len() * stride);
+    let byte = |v: f32| (v * 255. + 0.5) as u8;
+    let half = |v: f32| f16::from_f32(v).to_bits().to_le_bytes();
+    if format >= Y8
+        && rows.iter().any(|&[r, g, b, a]| {
+            r.to_bits() != g.to_bits()
+                || r.to_bits() != b.to_bits()
+                || ((format == Y8 || format == Y16) && a != 1.)
+        })
+    {
+        return Err("Texture channel layout changed within a mip pyramid".into());
+    }
+    match format {
+        Y8 => bytes.extend(rows.iter().map(|p| byte(p[0]))),
+        YA8 => bytes.extend(rows.iter().flat_map(|p| [byte(p[0]), byte(p[3])])),
+        Y16 => bytes.extend(rows.iter().flat_map(|p| half(p[0]))),
+        YA16 => bytes.extend(rows.iter().flat_map(|p| [p[0], p[3]]).flat_map(half)),
+        BYTE => bytes.extend(rows.iter().flatten().copied().map(byte)),
+        HALF => bytes.extend(rows.iter().flatten().copied().flat_map(half)),
+        _ => unreachable!(),
+    }
+    Ok(stride)
+}
+
 /// Keep level zero contiguous for device lookups. Append each tile's
 /// reductions in order so all launches can share the render stream.
 pub(crate) fn upload(
@@ -170,17 +236,24 @@ pub(crate) fn upload(
     let mut total = u32::try_from(base.len())?;
     let mut imported = vec![false; layout.len()];
     for (&index, texture) in &atlas.native {
-        use crust_core::mtlx::{ImagePixels, MipFormat};
+        use crust_core::mtlx::{ImagePixels, MipChannels, MipFormat};
         let tile = &mut layout[index];
-        tile.offset = total;
+
         let file =
             texture.0.mip_size(tile.number, 0) == Some((tile.width as usize, tile.height as usize));
         imported[index] = file && enabled && compatible_chain(texture, *tile);
         tile.format = if file && (!enabled || imported[index]) {
-            match texture.0.mip_format() {
-                MipFormat::Float => FLOAT,
-                MipFormat::Half => HALF,
-                MipFormat::Unorm8 => BYTE,
+            match (
+                texture.0.mip_format(),
+                texture.0.mip_hints(tile.number).channels,
+            ) {
+                (MipFormat::Float, _) => FLOAT,
+                (MipFormat::Half, MipChannels::Grey) => Y16,
+                (MipFormat::Half, MipChannels::GreyAlpha) => YA16,
+                (MipFormat::Half, _) => HALF,
+                (MipFormat::Unorm8, MipChannels::Grey) => Y8,
+                (MipFormat::Unorm8, MipChannels::GreyAlpha) => YA8,
+                (MipFormat::Unorm8, _) => BYTE,
             }
         } else if matches!(
             texture.0.image_pixels(tile.number),
@@ -190,15 +263,41 @@ pub(crate) fn upload(
         } else {
             FLOAT
         };
+    }
+    let t = profile.stamp();
+    let sources = resident::plan(atlas, &imported)?;
+    profile.finish("texture_metadata_check", t, 0);
+    for &index in atlas.native.keys() {
+        let tile = &mut layout[index];
+        match sources[index] {
+            Source::Alias(_) => continue,
+            Source::Constant(_) => {
+                tile.width = 1;
+                tile.height = 1;
+                tile.format = FLOAT;
+            }
+            Source::Original => {}
+        }
+        tile.offset = total;
         total = total
             .checked_add(slots(tile.width * tile.height, tile.format))
             .ok_or("Texture base offsets overflow")?;
     }
     let count = if enabled {
-        mip_layout(total as usize, &mut layout)? as usize
+        mip_layout(total as usize, &mut layout, &sources)? as usize
     } else {
         total as usize
     };
+    // Keep distinct UDIM numbers even when the underlying pixels are shared.
+    for (index, source) in sources.iter().enumerate() {
+        if let Source::Alias(other) = source {
+            layout[index] = Tile {
+                number: tiles[index].number,
+                ..layout[*other]
+            };
+            imported[index] = true;
+        }
+    }
     let staging = atlas
         .native
         .iter()
@@ -251,11 +350,21 @@ pub(crate) fn upload(
         region(0, base.len() as u32)?.copy_from_host(stream, base)?;
         profile.finish("scene_upload", t, size_of_val(base));
     }
-    let mut packed = Vec::<u32>::new();
+    let mut packed = Vec::<u8>::new();
     let mut rows = Vec::new();
     for (&index, texture) in &atlas.native {
         use crust_core::mtlx::ImagePixels;
         let tile = layout[index];
+        match sources[index] {
+            Source::Alias(_) => continue,
+            Source::Constant(value) => {
+                let t = profile.stamp();
+                region(tile.offset, 1)?.copy_from_host(stream, &[value])?;
+                profile.finish("scene_upload", t, size_of::<Value>());
+                continue;
+            }
+            Source::Original => {}
+        }
         let width = tile.width as usize;
         let height = tile.height as usize;
         if texture.0.mip_size(tile.number, 0) == Some((width, height)) {
@@ -293,22 +402,16 @@ pub(crate) fn upload(
                         profile.finish("scene_upload", t, bytes);
                     } else {
                         let t = profile.stamp();
-                        packed.clear();
-                        let stride = if dst.format == HALF {
-                            use exr::prelude::f16;
-                            packed.extend(rows.iter().flat_map(|rgba| {
-                                let [r, g, b, a] = rgba.map(|v| f16::from_f32(v).to_bits() as u32);
-                                [r | (g << 16), b | (a << 16)]
-                            }));
-                            8
-                        } else {
-                            packed.extend(rows.iter().map(|rgba| {
-                                u32::from_le_bytes(rgba.map(|v| (v * 255. + 0.5) as u8))
-                            }));
-                            4
+                        let stride = pack_rows(dst.format, &rows, &mut packed)?;
+                        profile.finish("texture_pack", t, packed.len());
+                        let storage = data
+                            .storage()
+                            .slice_bytes(start + first * w * stride, packed.len())?;
+                        // SAFETY: this view covers the exact bytes of one disjoint
+                        // batch. The allocation remains zeroed in any tail padding.
+                        let mut target = unsafe {
+                            DeviceBuffer::<u8>::from_storage_copy(storage, packed.len())?
                         };
-                        profile.finish("texture_pack", t, len * stride);
-                        let mut target = words(start + first * w * stride, packed.len())?;
                         let t = profile.stamp();
                         target.copy_from_host(stream, &packed)?;
                         profile.finish("scene_upload", t, len * stride);
@@ -602,6 +705,116 @@ mod tests {
     use cuda_core::CudaContext;
 
     #[test]
+    fn grey_and_alpha_pack_odd_tails_without_losing_coverage() -> Result<()> {
+        for (format, stride) in [(Y8, 1), (YA8, 2), (Y16, 2), (YA16, 4)] {
+            let pixels: Vec<_> = (0..19)
+                .map(|i| {
+                    let y = if format >= Y16 {
+                        i as f32 - 2.
+                    } else {
+                        i as f32 / 255.
+                    };
+                    let a = match format {
+                        YA8 => (255 - i) as f32 / 255.,
+                        YA16 => 0.5,
+                        _ => 1.,
+                    };
+                    [y, y, y, a]
+                })
+                .collect();
+            let mut bytes = Vec::new();
+            assert_eq!(pack_rows(format, &pixels, &mut bytes)?, stride);
+            assert_eq!(bytes.len(), pixels.len() * stride);
+            bytes.resize(slots(19, format) as usize * 16, 0);
+            let mut data = vec![Value::default()];
+            for slot in bytes.chunks_exact(16) {
+                data.push(Value(std::array::from_fn(|i| {
+                    f32::from_le_bytes(slot[i * 4..i * 4 + 4].try_into().unwrap())
+                })));
+            }
+            for (i, pixel) in pixels.iter().enumerate() {
+                assert_eq!(fetch(&data, 1, format, i as u32).0, *pixel);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_oiio_hints_preserve_udims_and_check_every_resident_level() -> Result<()> {
+        use crust_core::mtlx::{MipHints, Texture, TextureRef};
+        struct File;
+        impl Texture for File {
+            fn image_tiles(&self) -> Vec<(u32, usize, usize)> {
+                (1001..=1006).map(|n| (n, 4, 4)).collect()
+            }
+            fn mip_size(&self, _: u32, l: usize) -> Option<(usize, usize)> {
+                let w = 4usize >> l;
+                (w > 0).then_some((w, w))
+            }
+            fn mip_hints(&self, n: u32) -> MipHints {
+                // All tags claim the same hash. The third file has different
+                // authored mips and the fourth has a stale constant tag.
+                MipHints {
+                    oiio_sha1: Some([1; 20]),
+                    constant: n >= 1004,
+                    ..Default::default()
+                }
+            }
+            fn read_mip_rows(
+                &self,
+                n: u32,
+                l: usize,
+                _: usize,
+                out: &mut [[f32; 4]],
+            ) -> std::io::Result<()> {
+                for (i, pixel) in out.iter_mut().enumerate() {
+                    let x = match n {
+                        1003 if l > 0 => 10.,
+                        1004 if l > 0 => 5.,
+                        1004..=1006 => 4.,
+                        _ => i as f32,
+                    };
+                    *pixel = [x, 0., 0., 0.5];
+                }
+                Ok(())
+            }
+            fn eval(&self, _: f32, _: f32, _: f32) -> [f32; 4] {
+                unreachable!()
+            }
+        }
+        let mut atlas = Atlas::default();
+        atlas.upload_image(&TextureRef(std::sync::Arc::new(File)))?;
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.default_stream();
+        // SAFETY: the test executable embeds the CUDA module.
+        let module = unsafe { kernels::load(&ctx)? };
+        for enabled in [true, false] {
+            let (data, desc) = upload(&stream, &module, &atlas, enabled, 0, &Default::default())?;
+            let tiles = desc.to_host_vec(&stream)?;
+            let values = data.to_host_vec(&stream)?;
+            for (i, t) in tiles.iter().enumerate() {
+                assert_eq!(t.number, 1001 + i as u32);
+            }
+            assert_eq!(tiles[0].offset, tiles[1].offset);
+            assert_eq!(tiles[0].next, tiles[1].next);
+            assert_eq!(tiles[4].offset, tiles[5].offset);
+            assert_eq!(tiles[4].width, 1);
+            assert_eq!(values[tiles[4].offset as usize].0, [4., 0., 0., 0.5]);
+            if enabled {
+                assert_ne!(tiles[0].offset, tiles[2].offset);
+                assert_eq!(tiles[3].width, 4);
+                assert_eq!(values[tiles[3].next as usize].0[0], 5.);
+                assert_eq!(values.len(), 3 * 21 + 1);
+            } else {
+                assert_eq!(tiles[0].offset, tiles[2].offset);
+                assert_eq!(tiles[3].width, 1);
+                assert_eq!(values.len(), 17);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packed_levels_align_odd_tails_and_decode_before_filtering() {
         let mut tiles = [
             Tile {
@@ -621,7 +834,7 @@ mod tests {
                 next: 0,
             },
         ];
-        let end = mip_layout(12, &mut tiles).unwrap();
+        let end = mip_layout(12, &mut tiles, &[Source::Original; 2]).unwrap();
         assert_eq!(tiles[0].next, 12);
         assert_eq!(tiles[1].next, 17);
         assert_eq!(end, 21);
@@ -647,10 +860,10 @@ mod tests {
             next: 0,
         }; 5];
         let base = 5 * 4096 * 4096;
-        let count = mip_layout(base, &mut tiles).unwrap();
+        let count = mip_layout(base, &mut tiles, &[Source::Original; 5]).unwrap();
         assert_eq!(count, 111_848_105);
         assert_eq!(tiles[0].next, base as u32);
-        assert!(mip_layout(u32::MAX as usize - 1, &mut tiles).is_err());
+        assert!(mip_layout(u32::MAX as usize - 1, &mut tiles, &[Source::Original; 5]).is_err());
         let mib = 1024 * 1024;
         let needed = count as usize * size_of::<Value>();
         assert!(needed < texture_budget(2048 * mib, 128 * mib));

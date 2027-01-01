@@ -113,3 +113,29 @@ The [textured USD preview scene](../../samples/usdpreview_textured.usda)
 also matched the control at 256 spp, split 8 and Sobol blue noise.
 The sample's small textures stay on the original float path. Its CUDA
 regression checks the two UDIM colours, mirrored metal mask and normal map.
+
+## OIIO metadata and greyscale storage
+
+Compared the previous packed renderer at `80a8d524` with the optimized
+build on the RTX 3070. The filter scene used two albedo samples per pixel
+with `--mtlx-kernel default` and raw colour bindings. OpenImageIO generated
+64×64 tiles. The Y and YA files used channels from the same 2048² colour
+map. Each duplicate test referenced two identical 2048² UDIMs with separate
+numbers. Constant files were 256². Profile sizes include tile descriptors.
+
+| Texture | Previous | Optimized |
+|---|---:|---:|
+| UINT8 TIFF Y | 21.33 MiB | **5.33 MiB** |
+| UINT8 TIFF YA | 21.33 MiB | **10.67 MiB** |
+| HALF EXR Y | 42.67 MiB | **10.67 MiB** |
+| HALF EXR YA | 42.67 MiB | **21.33 MiB** |
+| Constant UINT8 TIFF | 349,560 B | **40 B** |
+| Constant HALF EXR | 699,080 B | **40 B** |
+| Two identical UINT8 TIFF UDIMs | 42.67 MiB | **21.33 MiB** |
+| Two identical HALF EXR UDIMs | 85.33 MiB | **42.67 MiB** |
+
+All eight output EXRs were byte-identical to their controls. Compute
+Sanitizer memcheck reported zero errors for each case. This is a storage
+comparison. Verification reads the candidate files and can repeat work
+if the CPU tile cache evicts data before upload. The two duplicate tests
+spent about 190 ms (TIFF) and 368 ms (EXR) on verification in a single run.

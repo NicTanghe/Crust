@@ -413,6 +413,17 @@ impl Texture2D for StreamingTexture {
             .collect()
     }
 
+    fn mip_hints(&self, number: u32) -> crust_core::mtlx::MipHints {
+        let Some(chart) = self.upload_chart(number, 0) else {
+            return Default::default();
+        };
+        let mut hints = chart.file.inner.hints();
+        if self.gamut.is_some() {
+            hints.channels = crust_core::mtlx::MipChannels::Rgba;
+        }
+        hints
+    }
+
     fn mip_format(&self) -> crust_core::mtlx::MipFormat {
         use crust_core::mtlx::MipFormat;
         if self.gamut.is_some() {

@@ -43,6 +43,7 @@ mod exr_read;
 mod exr_write;
 mod make;
 mod maketx;
+mod metadata;
 mod read;
 mod sha1;
 mod stream;
@@ -230,6 +231,7 @@ pub enum TileReader {
 /// above — level selection, bilinear taps, UDIM addressing, the cache itself —
 /// is written once against this and not per format.
 pub(crate) trait Backend: Debug + Send + Sync {
+    fn hints(&self) -> crust_core::mtlx::MipHints;
     fn levels(&self) -> &[LevelInfo];
     fn tile_edge(&self) -> usize;
     fn path(&self) -> &Path;

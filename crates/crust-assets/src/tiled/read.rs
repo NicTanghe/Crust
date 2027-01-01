@@ -24,6 +24,7 @@ pub type TiffReader = Decoder<BufReader<File>>;
 /// The immutable geometry of one tiled, mip-mapped TIFF.
 #[derive(Clone, Debug)]
 pub struct TiffFile {
+    hints: crust_core::mtlx::MipHints,
     path: PathBuf,
     levels: Vec<LevelInfo>,
     tile_edge: usize,
@@ -102,6 +103,21 @@ impl TiffFile {
             .is_some_and(|v| v.first() == Some(&3));
 
         let alpha_at = alpha_sample(&mut dec);
+        let mut hints = super::metadata::description(
+            &dec.get_tag_ascii_string(Tag::ImageDescription)
+                .unwrap_or_default(),
+        );
+        hints.channels = match (
+            u16s(&mut dec, Tag::SamplesPerPixel)
+                .first()
+                .copied()
+                .unwrap_or(1),
+            alpha_at,
+        ) {
+            (1, None) => crust_core::mtlx::MipChannels::Grey,
+            (_, Some(1)) => crust_core::mtlx::MipChannels::GreyAlpha,
+            _ => crust_core::mtlx::MipChannels::Rgba,
+        };
         let associated = dec
             .find_tag(Tag::ExtraSamples)
             .ok()
@@ -173,6 +189,7 @@ impl TiffFile {
         }
 
         Ok(TiffFile {
+            hints,
             path: path.to_path_buf(),
             levels,
             tile_edge,
@@ -243,6 +260,9 @@ impl TiffFile {
 }
 
 impl Backend for TiffFile {
+    fn hints(&self) -> crust_core::mtlx::MipHints {
+        self.hints
+    }
     fn levels(&self) -> &[LevelInfo] {
         &self.levels
     }

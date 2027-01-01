@@ -15,6 +15,7 @@ pub(super) mod filter;
 mod micromap;
 mod opacity;
 mod program;
+mod resident;
 use program::{Bindings, Slots};
 pub(crate) use program::{Instruction, Tile, Value};
 pub(super) use program::{LOCAL, Spill};

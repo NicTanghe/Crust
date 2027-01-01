@@ -31,6 +31,24 @@ pub enum MipFormat {
     Float,
 }
 
+/// Layout after decoding. A grey channel is replicated to RGB at lookup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MipChannels {
+    Grey,
+    GreyAlpha,
+    #[default]
+    Rgba,
+}
+
+/// Per-file hints. External metadata may be stale or describe only level zero.
+/// Verify decoded rows before dropping a tile or sharing storage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MipHints {
+    pub oiio_sha1: Option<[u8; 20]>,
+    pub constant: bool,
+    pub channels: MipChannels,
+}
+
 /// A UV-addressed texture the host has opened and can sample.
 ///
 /// The compiled [`crate::Program`] holds `Arc<dyn Texture>` handles and calls
@@ -60,6 +78,11 @@ pub trait Texture: Send + Sync {
     /// guarantee every channel survives a narrower representation.
     fn mip_format(&self) -> MipFormat {
         MipFormat::Float
+    }
+
+    /// Optional per-UDIM metadata for resident texture storage.
+    fn mip_hints(&self, _number: u32) -> MipHints {
+        MipHints::default()
     }
 
     /// Fill complete rows in increasing V order with working-space RGBA.

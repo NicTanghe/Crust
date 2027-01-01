@@ -267,6 +267,31 @@ impl ExrFile {
 }
 
 impl Backend for ExrFile {
+    fn hints(&self) -> crust_core::mtlx::MipHints {
+        use crust_core::mtlx::MipChannels;
+        use exr::meta::attribute::AttributeValue;
+        let h = &self.meta.headers[0];
+        let mut hints = crust_core::mtlx::MipHints::default();
+        for (key, value) in h
+            .own_attributes
+            .other
+            .iter()
+            .chain(&h.shared_attributes.other)
+        {
+            if let AttributeValue::Text(v) = value {
+                super::metadata::attribute(&mut hints, &key.to_string(), &v.to_string());
+            }
+        }
+        if self.rgb[0] == self.rgb[1] && self.rgb[1] == self.rgb[2] {
+            hints.channels = if self.alpha.is_some() {
+                MipChannels::GreyAlpha
+            } else {
+                MipChannels::Grey
+            };
+        }
+        hints
+    }
+
     fn levels(&self) -> &[LevelInfo] {
         &self.levels
     }

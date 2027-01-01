@@ -34,6 +34,20 @@ mode selection until the RGB renderer is working.
 | Spectral rendering | After RGB validation |
 | Dispersion from wavelength-dependent refractive indices | Planned for the spectral renderer |
 
+### Offline rendering priorities
+
+| Work | Priority |
+|---|---|
+| OIIO metadata, duplicate and constant tiles, grey and grey-alpha storage | Implemented for compatible tiled textures |
+| RGB volume transport and OpenVDB density grids | Proposed next. Validate homogeneous fog and shadow transmittance against [the CPU scene](../samples/fog.usda), then import a single transformed density grid. |
+| Software virtual texturing, page tables and GPU page caches with eviction | Deferred. Probably little benefit for offline scenes that fit in VRAM. |
+| Demand-driven GPU texture streaming, asynchronous uploads and prefetching | Deferred for the same reason. Revisit when production scenes exceed VRAM. |
+| Out-of-core fallbacks using managed memory or sparse CUDA textures | Deferred. Benchmark capacity and final-frame time on an oversized scene first. |
+| Hardware texture filtering investigation | Low priority until profiles show filtering dominates offline rendering. |
+
+The CPU tile cache remains active. GPU volume work can proceed independently
+of these deferred texture experiments.
+
 ## Setup
 
 ```bash
@@ -391,8 +405,21 @@ pyramids use RGBA8 on the GPU and compatible half pyramids use RGBA16F.
 Gamut conversion and incompatible mip chains keep RGBA32F storage.
 For full FLOAT input precision, use an `.exr` with `CRUST_TEX_STREAM=0`
 to preload level zero and let CUDA generate the mipmaps. Keep streaming
-enabled for `.tx`. Reading the pyramid requires no OIIO metadata. The
-GPU importer does not use OIIO hashes or constant-colour tags for shortcuts.
+enabled for `.tx`.
+
+The GPU importer reads optional `oiio:SHA-1` and `oiio:ConstantColor`
+from TIFF ImageDescription or OpenEXR attributes. Matching hashes group
+candidate tiles. Before sharing storage, Crust compares working-space
+RGBA values across every level that will be uploaded. It checks constant
+tags the same way and stores one decoded float texel per distinct verified
+constant. Each UDIM retains its own number. Files without these tags still
+load normally. Verification can add CPU reads. The JSON profile records
+that time as `texture_metadata_check`.
+
+Compatible greyscale (Y) and greyscale with alpha (YA) pyramids use one
+or two channels at 8-bit or half precision. The sampler replicates Y to
+RGB and preserves alpha. Inputs needing a gamut transform or a regenerated
+mip chain retain the existing full-colour path.
 
 The GPU layout halves each axis, rounding up to the next integer and stopping
 at 1×1. Incomplete chains, incompatible dimensions and inputs requiring a
@@ -429,7 +456,7 @@ for raw RGBA8 pyramids. If the scene
 exceeds the budget, the error shows required and available memory. Lower
 `CRUST_TEX_MAX` for images or `--bake-size` for the UV fallback. Preloaded textures
 must also fit in host RAM during import. The complete atlas remains resident
-in VRAM during rendering. On-demand GPU streaming is pending.
+in VRAM during rendering. On-demand GPU streaming is [deferred](#offline-rendering-priorities).
 
 A ray cone grows from the camera pixel and widens with surface roughness
 and diffuse bounces. The renderer projects it onto triangle or sphere UVs.
