@@ -83,3 +83,33 @@ before and after enabling batched 8-bit TIFF reads.
 The filtered OpenEXR render was byte-identical with either filename
 extension. The sRGB binding decoded level zero before CUDA filtering.
 The TIFF writer promoted HALF to FLOAT, so the HALF check used OpenEXR.
+
+## Packed GPU storage and USD preview materials
+
+RTX 3070, three warm runs of each variant with alternating order. The
+control included the new USD preview graph translation and stored every
+texture as RGBA32F. Both used the same five 4096² PNG maps and the
+`--split 4 --mtlx-kernel default --sampler sobolBn --spp 4` settings above.
+Times in milliseconds are medians. Kernel time includes texture setup.
+
+| Scene | Storage | Texture MiB | GPU ms | Wall ms |
+|---|---|---:|---:|---:|
+| Basic | RGBA32F | 1706.67 | 24.92 | 1028.55 |
+| Basic | RGBA8 base, float mips | **746.67** | **18.74** | **994.49** |
+| Dense | RGBA32F | 1706.67 | **669.00** | 2035.56 |
+| Dense | RGBA8 base, float mips | **746.67** | 694.79 | **2025.74** |
+
+The packed allocation saved 960 MiB in each scene. Dense GPU time
+increased by 3.9% in this run. The small wall-time change is within the
+observed run-to-run variation. Every pair of EXRs matched byte for byte.
+
+With authored 2048² pyramids, raw UINT8 TIFF used 21.33 MiB, and the half
+cache path for OpenEXR, UINT16 TIFF and FLOAT TIFF used 42.67 MiB. The
+sRGB TIFF binding retained 85.33 MiB of linear float storage. All five
+albedo renders matched the control using the same Sobol blue-noise sampler.
+Memcheck reported zero errors for the packed PNG, raw TIFF and HALF EXR paths.
+
+The [textured USD preview scene](../../samples/usdpreview_textured.usda)
+also matched the control at 256 spp, split 8 and Sobol blue noise.
+The sample's small textures stay on the original float path. Its CUDA
+regression checks the two UDIM colours, mirrored metal mask and normal map.

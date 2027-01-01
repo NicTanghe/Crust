@@ -5,16 +5,83 @@ use crate::{BLOCK_SIZE, renderer::kernels};
 use cuda_core::LaunchConfig1D;
 use cuda_core::{CudaStream, DeviceBuffer};
 
+// Offsets are 16-byte slots throughout. Each packed level rounds its tail
+// to one slot so the next level can change format without misalignment.
+const FLOAT: u32 = 0;
+const HALF: u32 = 1;
+const BYTE: u32 = 2;
+const TABLE: u32 = 3;
+const LUT_SLOTS: u32 = 64;
+
+#[inline]
+fn slots(texels: u32, format: u32) -> u32 {
+    match format {
+        HALF => texels.div_ceil(2),
+        BYTE => texels.div_ceil(4),
+        TABLE => LUT_SLOTS + texels.div_ceil(4),
+        _ => texels,
+    }
+}
 impl Tile {
     #[inline]
+    fn lower_format(self) -> u32 {
+        // Generated levels stay linear float to preserve filter precision.
+        if self.format == TABLE {
+            FLOAT
+        } else {
+            self.format
+        }
+    }
+    #[inline]
     fn smaller(self) -> Self {
+        let width = (self.width + 1) / 2;
+        let height = (self.height + 1) / 2;
+        let format = self.lower_format();
         Self {
             offset: self.next,
-            width: (self.width + 1) / 2,
-            height: (self.height + 1) / 2,
-            next: self.next + ((self.width + 1) / 2) * ((self.height + 1) / 2),
+            width,
+            height,
+            format,
+            next: self.next + slots(width * height, format),
             number: self.number,
         }
+    }
+}
+
+// Decode before interpolation, including the per-source RGB transfer curve.
+// Alpha is always linear coverage.
+#[inline]
+fn fetch(data: &[Value], offset: u32, format: u32, i: u32) -> Value {
+    if format == FLOAT {
+        return data[(offset + i) as usize];
+    }
+    // SAFETY: Value is repr(C) containing exactly four f32 lanes. All bit
+    // patterns are valid and this view is read-only for the slice lifetime.
+    let words = unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u32>(), data.len() * 4) };
+    let start = offset as usize * 4;
+    if format == HALF {
+        let p = start + i as usize * 2;
+        let (r, g) = cuda_device::convert::cvt_f32x2_f16x2(words[p]);
+        let (b, a) = cuda_device::convert::cvt_f32x2_f16x2(words[p + 1]);
+        return Value([r, g, b, a]);
+    }
+    let table = format == TABLE;
+    let bits = words[start + if table { 256 } else { 0 } + i as usize];
+    let (r, g, b, a) = (
+        bits & 255,
+        (bits >> 8) & 255,
+        (bits >> 16) & 255,
+        (bits >> 24) as f32 / 255.,
+    );
+    if table {
+        Value([
+            f32::from_bits(words[start + r as usize]),
+            f32::from_bits(words[start + g as usize]),
+            f32::from_bits(words[start + b as usize]),
+            a,
+        ])
+    } else {
+        Value([r as f32 / 255., g as f32 / 255., b as f32 / 255., a])
     }
 }
 
@@ -30,7 +97,7 @@ fn mip_layout(base: usize, layout: &mut [Tile]) -> Result<u32> {
             h = h.div_ceil(2);
             count = w
                 .checked_mul(h)
-                .and_then(|n| count.checked_add(n))
+                .and_then(|n| count.checked_add(slots(n, tile.lower_format())))
                 .ok_or("Mipmaps exceed 32-bit texel offsets. Lower CRUST_TEX_MAX")?;
         }
     }
@@ -100,13 +167,37 @@ pub(crate) fn upload(
     let base = atlas.texels.as_slice();
     let tiles = atlas.tiles.as_slice();
     let mut layout = tiles.to_vec();
-    for &index in atlas.native.keys() {
-        layout[index].offset += base.len() as u32;
+    let mut total = u32::try_from(base.len())?;
+    let mut imported = vec![false; layout.len()];
+    for (&index, texture) in &atlas.native {
+        use crust_core::mtlx::{ImagePixels, MipFormat};
+        let tile = &mut layout[index];
+        tile.offset = total;
+        let file =
+            texture.0.mip_size(tile.number, 0) == Some((tile.width as usize, tile.height as usize));
+        imported[index] = file && enabled && compatible_chain(texture, *tile);
+        tile.format = if file && (!enabled || imported[index]) {
+            match texture.0.mip_format() {
+                MipFormat::Float => FLOAT,
+                MipFormat::Half => HALF,
+                MipFormat::Unorm8 => BYTE,
+            }
+        } else if matches!(
+            texture.0.image_pixels(tile.number),
+            Some(ImagePixels::Bytes { .. })
+        ) {
+            TABLE
+        } else {
+            FLOAT
+        };
+        total = total
+            .checked_add(slots(tile.width * tile.height, tile.format))
+            .ok_or("Texture base offsets overflow")?;
     }
     let count = if enabled {
-        mip_layout(atlas.texel_count(), &mut layout)? as usize
+        mip_layout(total as usize, &mut layout)? as usize
     } else {
-        atlas.texel_count()
+        total as usize
     };
     let staging = atlas
         .native
@@ -149,12 +240,18 @@ pub(crate) fn upload(
         // aliases. Each launch reads and writes disjoint ranges on one stream.
         Ok(unsafe { DeviceBuffer::from_storage_copy(storage, len as usize)? })
     };
+    let words = |offset: usize, len: usize| -> Result<DeviceBuffer<u32>> {
+        let storage = data.storage().slice_bytes(offset, len * 4)?;
+        // SAFETY: a packed slot holds four aligned u32 words. Batch ranges are
+        // disjoint and no render accesses this allocation during upload.
+        Ok(unsafe { DeviceBuffer::from_storage_copy(storage, len)? })
+    };
     if !base.is_empty() {
         let t = profile.stamp();
         region(0, base.len() as u32)?.copy_from_host(stream, base)?;
         profile.finish("scene_upload", t, size_of_val(base));
     }
-    let mut imported = vec![false; layout.len()];
+    let mut packed = Vec::<u32>::new();
     let mut rows = Vec::new();
     for (&index, texture) in &atlas.native {
         use crust_core::mtlx::ImagePixels;
@@ -162,8 +259,7 @@ pub(crate) fn upload(
         let width = tile.width as usize;
         let height = tile.height as usize;
         if texture.0.mip_size(tile.number, 0) == Some((width, height)) {
-            let full = enabled && compatible_chain(texture, tile);
-            imported[index] = full;
+            let full = imported[index];
             let mut dst = tile;
             let mut level = 0;
             loop {
@@ -186,15 +282,37 @@ pub(crate) fn upload(
                         t,
                         bytes,
                     );
-                    let offset = (dst.offset as usize + first * w) * size_of::<Value>();
-                    let storage = data.storage().slice_bytes(offset, bytes)?;
-                    // SAFETY: Value is repr(C) with a single [f32;4] field.
-                    // Each batch writes a disjoint region before sampling.
-                    let mut target =
-                        unsafe { DeviceBuffer::<[f32; 4]>::from_storage_copy(storage, len)? };
-                    let t = profile.stamp();
-                    target.copy_from_host(stream, &rows)?;
-                    profile.finish("scene_upload", t, bytes);
+                    let start = dst.offset as usize * size_of::<Value>();
+                    if dst.format == FLOAT {
+                        let storage = data.storage().slice_bytes(start + first * w * 16, bytes)?;
+                        // SAFETY: Value is repr(C) with one [f32;4] field. The batch is disjoint.
+                        let mut target =
+                            unsafe { DeviceBuffer::<[f32; 4]>::from_storage_copy(storage, len)? };
+                        let t = profile.stamp();
+                        target.copy_from_host(stream, &rows)?;
+                        profile.finish("scene_upload", t, bytes);
+                    } else {
+                        let t = profile.stamp();
+                        packed.clear();
+                        let stride = if dst.format == HALF {
+                            use exr::prelude::f16;
+                            packed.extend(rows.iter().flat_map(|rgba| {
+                                let [r, g, b, a] = rgba.map(|v| f16::from_f32(v).to_bits() as u32);
+                                [r | (g << 16), b | (a << 16)]
+                            }));
+                            8
+                        } else {
+                            packed.extend(rows.iter().map(|rgba| {
+                                u32::from_le_bytes(rgba.map(|v| (v * 255. + 0.5) as u8))
+                            }));
+                            4
+                        };
+                        profile.finish("texture_pack", t, len * stride);
+                        let mut target = words(start + first * w * stride, packed.len())?;
+                        let t = profile.stamp();
+                        target.copy_from_host(stream, &packed)?;
+                        profile.finish("scene_upload", t, len * stride);
+                    }
                 }
                 if !full || (w == 1 && h == 1) {
                     break;
@@ -222,50 +340,55 @@ pub(crate) fn upload(
             return Err("Inconsistent texture tile shape".into());
         }
         let chunk = (CHUNK_PIXELS / width).max(1);
-        let table = if bytes.is_empty() {
-            None
-        } else {
-            Some(profile.upload(stream, floats)?)
-        };
+        if tile.format == TABLE {
+            let t = profile.stamp();
+            let lut: [u32; 256] = std::array::from_fn(|i| floats[i].to_bits());
+            words(tile.offset as usize * 16, 256)?.copy_from_host(stream, &lut)?;
+            profile.finish("scene_upload", t, 1024);
+        }
         for y in (0..height).step_by(chunk) {
             let end = (y + chunk).min(height);
             let range = y * stride..end * stride;
-            let source = profile.upload(
-                stream,
-                if bytes.is_empty() {
-                    &[]
-                } else {
-                    &bytes[range.clone()]
-                },
-            )?;
-            let linear;
-            let values = if let Some(lut) = &table {
-                lut
-            } else {
-                linear = profile.upload(stream, &floats[range])?;
-                &linear
-            };
             let rows = (end - y) as u32;
             let n = rows * tile.width;
-            let mut output = region(tile.offset + ((height - end) * width) as u32, n)?;
-            let launch = module.prepare_unpack_texture(LaunchConfig1D::new(
-                n.div_ceil(BLOCK_SIZE),
-                BLOCK_SIZE,
-                0,
-            ))?;
-            profile.kernel(stream, "texture_unpack", || {
-                module.unpack_texture(
-                    stream,
-                    &launch,
-                    &source,
-                    values,
-                    tile.width,
-                    rows,
-                    channels as u32,
-                    &mut output,
+            let config = LaunchConfig1D::new(n.div_ceil(BLOCK_SIZE), BLOCK_SIZE, 0);
+            let first = (height - end) * width;
+            if tile.format == TABLE {
+                let source = profile.upload(stream, &bytes[range])?;
+                let mut output = words(
+                    (tile.offset + LUT_SLOTS) as usize * 16 + first * 4,
+                    n as usize,
                 )?;
-                Ok(())
-            })?;
+                let launch = module.prepare_pack_texture(config)?;
+                profile.kernel(stream, "texture_pack", || {
+                    module.pack_texture(
+                        stream,
+                        &launch,
+                        &source,
+                        tile.width,
+                        rows,
+                        channels as u32,
+                        &mut output,
+                    )?;
+                    Ok(())
+                })?;
+            } else {
+                let source = profile.upload(stream, &floats[range])?;
+                let mut output = region(tile.offset + first as u32, n)?;
+                let launch = module.prepare_unpack_texture(config)?;
+                profile.kernel(stream, "texture_unpack", || {
+                    module.unpack_texture(
+                        stream,
+                        &launch,
+                        &source,
+                        tile.width,
+                        rows,
+                        channels as u32,
+                        &mut output,
+                    )?;
+                    Ok(())
+                })?;
+            }
         }
     }
     let descriptors = profile.upload(stream, &layout)?;
@@ -279,7 +402,7 @@ pub(crate) fn upload(
         let mut src = tile;
         while src.width > 1 || src.height > 1 {
             let dst = src.smaller();
-            let input = region(src.offset, src.width * src.height)?;
+            let input = region(src.offset, slots(src.width * src.height, src.format))?;
             let mut output = region(dst.offset, dst.width * dst.height)?;
             let launch = module.prepare_reduce(LaunchConfig1D::new(
                 (dst.width * dst.height).div_ceil(BLOCK_SIZE),
@@ -287,7 +410,15 @@ pub(crate) fn upload(
                 0,
             ))?;
             profile.kernel(stream, "mipmap", || {
-                module.reduce(stream, &launch, &input, src.width, src.height, &mut output)?;
+                module.reduce(
+                    stream,
+                    &launch,
+                    &input,
+                    src.width,
+                    src.height,
+                    src.format,
+                    &mut output,
+                )?;
                 Ok(())
             })?;
             src = dst;
@@ -299,7 +430,7 @@ pub(crate) fn upload(
 /// Integrate the exact source area of a destination pixel. Odd axes can
 /// overlap three cells. Integer bounds avoid floating point edge overreads.
 #[inline]
-pub(crate) fn reduce_pixel(src: &[Value], w: u32, h: u32, i: u32) -> Value {
+pub(crate) fn reduce_pixel(src: &[Value], w: u32, h: u32, format: u32, i: u32) -> Value {
     let (w, h, i) = (w as u64, h as u64, i as u64);
     let (dw, dh) = ((w + 1) / 2, (h + 1) / 2);
     let (x, y) = (i % dw, i / dw);
@@ -311,7 +442,7 @@ pub(crate) fn reduce_pixel(src: &[Value], w: u32, h: u32, i: u32) -> Value {
         for col in x0 / dw..(x1 + dw - 1) / dw {
             let wx = x1.min((col + 1) * dw) - x0.max(col * dw);
             let weight = (wx * wy) as f32 / (w * h) as f32;
-            let p = src[(row * w + col) as usize];
+            let p = fetch(src, 0, format, (row * w + col) as u32);
             for lane in 0..4 {
                 out.0[lane] += p.0[lane] * weight;
             }
@@ -386,11 +517,11 @@ impl Maps<'_> {
         let wrap = tile.number == 0;
         let (j, k, t) = axis(u, w, wrap);
         let (row, next, ty) = axis(v, h, wrap);
-        let a = tile.offset + row * w;
-        let b = tile.offset + next * w;
-        let p = self.texels;
-        let low = p[(a + j) as usize].blend(p[(a + k) as usize], t);
-        let high = p[(b + j) as usize].blend(p[(b + k) as usize], t);
+        let a = row * w;
+        let b = next * w;
+        let read = |i| fetch(self.texels, tile.offset, tile.format, i);
+        let low = read(a + j).blend(read(a + k), t);
+        let high = read(b + j).blend(read(b + k), t);
         low.blend(high, ty)
     }
 
@@ -426,7 +557,7 @@ impl Maps<'_> {
             level += 1;
         }
         if low.width == 1 && low.height == 1 {
-            return self.texels[low.offset as usize];
+            return fetch(self.texels, low.offset, low.format, 0);
         }
         let frac = lod - level as f32;
         let mut dx = 0.;
@@ -471,8 +602,44 @@ mod tests {
     use cuda_core::CudaContext;
 
     #[test]
+    fn packed_levels_align_odd_tails_and_decode_before_filtering() {
+        let mut tiles = [
+            Tile {
+                format: HALF,
+                number: 1001,
+                width: 5,
+                height: 3,
+                offset: 0,
+                next: 0,
+            },
+            Tile {
+                format: BYTE,
+                number: 1002,
+                width: 5,
+                height: 3,
+                offset: 8,
+                next: 0,
+            },
+        ];
+        let end = mip_layout(12, &mut tiles).unwrap();
+        assert_eq!(tiles[0].next, 12);
+        assert_eq!(tiles[1].next, 17);
+        assert_eq!(end, 21);
+        let half = Value([
+            f32::from_bits(0xc0003c00),
+            f32::from_bits(0x38004400),
+            0.,
+            0.,
+        ]);
+        assert_eq!(fetch(&[half], 0, HALF, 0).0, [1., -2., 4., 0.5]);
+        let byte = Value([0., 0., 0., f32::from_bits(0xff0080ff)]);
+        assert_eq!(fetch(&[byte], 0, BYTE, 3).0, [1., 128. / 255., 0., 1.]);
+    }
+
+    #[test]
     fn large_atlas_uses_available_vram_and_checks_offsets() {
         let mut tiles = [Tile {
+            format: 0,
             number: 1001,
             width: 4096,
             height: 4096,
@@ -604,7 +771,8 @@ mod tests {
             let (data, desc) = upload(&stream, &module, &atlas, enabled, 0, &Default::default())?;
             let tiles = desc.to_host_vec(&stream)?;
             let values = data.to_host_vec(&stream)?;
-            let at = |i: usize, j: usize| values[tiles[i].offset as usize + j].0;
+            assert_eq!(tiles[0].format, TABLE);
+            let at = |i: usize, j: u32| fetch(&values, tiles[i].offset, tiles[i].format, j).0;
             assert_eq!(at(0, 2), [127. * 0.125, 0.25, 0., 128. / 255.]);
             assert_eq!(at(0, 127 * 128), [0., 0., 0., 128. / 255.]);
             assert_eq!(at(1, 0), [7.; 4]);
@@ -626,6 +794,7 @@ mod tests {
             .enumerate()
         {
             tiles.push(Tile {
+                format: 0,
                 number: 1001 + i as u32,
                 width,
                 height,
@@ -660,6 +829,7 @@ mod tests {
     #[test]
     fn fractional_lod_and_anisotropic_detail() {
         let tile = Tile {
+            format: 0,
             number: 0,
             width: 4,
             height: 4,

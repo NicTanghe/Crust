@@ -22,6 +22,10 @@ use crate::ray::Ray;
 /// The hooks are named apart from `Material`'s methods so a call site with
 /// both traits in scope is never ambiguous.
 pub(crate) trait PatternMaterial: Send + Sync {
+    fn pattern_preview(&self) -> Option<&super::PreviewSurface> {
+        None
+    }
+
     /// [`Material::kind`].
     fn pattern_kind(&self) -> &'static str;
 
@@ -87,6 +91,10 @@ pub(crate) trait PatternMaterial: Send + Sync {
 }
 
 impl<T: PatternMaterial> Material for T {
+    fn preview_surface(&self) -> Option<&super::PreviewSurface> {
+        self.pattern_preview()
+    }
+
     fn kind(&self) -> &'static str {
         self.pattern_kind()
     }

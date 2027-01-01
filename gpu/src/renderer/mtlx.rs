@@ -515,6 +515,38 @@ mod tests {
     }
 
     #[test]
+    fn cuda_usd_preview_textured_inputs() -> Result<()> {
+        let path = "../samples/usdpreview_textured.usda";
+        let (_, _, _, atlas) = scene::load_scene(Path::new(path), 2)?;
+        assert_eq!(atlas.tiles.len(), 7);
+        assert!(atlas.charts.iter().all(|c| c.resolution == 1));
+        let albedo = render(path, 1)?;
+        // A single UV can hit a white stripe. Compare the mean colour of
+        // each UDIM interior away from the seam and geometry edges.
+        let chroma = |x: usize| {
+            (13..38)
+                .flat_map(|y| (x..x + 24).map(move |j| y * 160 + j))
+                .map(|i| albedo[i].x - albedo[i].z)
+                .sum::<f32>()
+                / 600.
+        };
+        assert!(chroma(17) > 0.1 && chroma(49) < -0.1);
+        let normals = render(path, 2)?;
+        assert!((52..79).any(|y| (88..143).any(|x| (normals[y * 160 + x].x - 0.5).abs() > 0.03)));
+        let spec = render(path, 5)?;
+        let mean = |x: usize| {
+            (52..79)
+                .flat_map(|y| (x..x + 8).map(move |j| y * 160 + j))
+                .map(|i| spec[i].x)
+                .sum::<f32>()
+                / 216.
+        };
+        // The inverted mirror repeats symmetrically across the lower left quad.
+        assert!(mean(16) > mean(41) * 2. && mean(67) > mean(41) * 2.);
+        Ok(())
+    }
+
+    #[test]
     fn external_graph_uv_tiles_normal_map_and_passes() -> Result<()> {
         let file = "../samples/materialx_basic.usda";
         let (_, _, _, atlas) = scene::load_scene(Path::new(file), 2)?;

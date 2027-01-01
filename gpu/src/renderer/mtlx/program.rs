@@ -91,6 +91,7 @@ pub(crate) struct Instruction {
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Tile {
+    pub format: u32,
     pub number: u32,
     pub width: u32,
     pub height: u32,

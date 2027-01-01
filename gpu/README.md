@@ -23,7 +23,7 @@ mode selection until the RGB renderer is working.
 | [Multiple lights, light tree and portals](https://github.com/NicTanghe/Crust/issues/4) | CPU-built light tree, iterative GPU traversal and USD DomeLight portal relationships. |
 | GGX multiple-scattering energy compensation | Implemented for opaque reflections |
 | Multiple scattering inside rough glass | Planned |
-| Material system | MaterialX subset, constant OpenPBR and preview materials |
+| Material system | MaterialX subset, constant OpenPBR and opaque textured USD preview materials |
 | MaterialX emission | Two-sided triangle and sphere emitters with light-tree sampling and MIS |
 | MaterialX opacity | Any-hit traversal and conservative software opacity micromaps |
 | MaterialX graph evaluation | Last-use slot allocation, common expression reuse and GPU spill storage |
@@ -207,6 +207,7 @@ sweep stays offline.
 ## MaterialX and render passes
 
 ```bash
+cargo oxide run -- -i ../samples/usdpreview_textured.usda --sampler sobolBn --split 8 --spp 256 --preview -o target/beauty.exr
 cargo oxide run -- -i ../samples/materialx_dynamic.usda --aov albedo --preview
 cargo oxide run -- -i ../samples/materialx_basic.usda --preview
 cargo oxide run -- -i ../samples/materialx_basic.usda --aov normal --spp 8 -o normal.png
@@ -218,6 +219,15 @@ surface. The [inline sample](../samples/materialx_inline.usda) should show a
 mint sphere where the preview fallback would give red. The [external document
 sample](../samples/materialx_basic.usda) exercises UV tiles, image textures,
 normal maps, metal and lacquer.
+
+The [USD preview sample](../samples/usdpreview_textured.usda) uses the same
+GPU interpreter. Look for red and blue UDIM tiles, an EXR checker with a
+roughness ramp, a mirrored metal mask (clearest in the specular pass), and
+a normal map under clearcoat. The importer supports opaque `UsdPreviewSurface`
+inputs connected through `UsdUVTexture` and `UsdPrimvarReader_float2`.
+It reuses the USD loader's colour spaces, channel selection, scale and bias.
+Preview cutouts, transmission, textured IOR, emission and black wrap remain
+unsupported in this path.
 
 The [dynamic sample](../samples/materialx_dynamic.mtlx) builds rings from
 world position and blends turquoise toward orange using the incoming ray
@@ -376,7 +386,9 @@ the file's reduction filter affects the result. Set the image colour space
 to match the stored data. Use raw for masks and normals.
 
 The streaming cache stores 8-bit TIFF samples as bytes. Wider TIFF samples
-and OpenEXR samples pass through half precision before upload to RGBA32F.
+and OpenEXR samples pass through half precision. Compatible raw byte
+pyramids use RGBA8 on the GPU and compatible half pyramids use RGBA16F.
+Gamut conversion and incompatible mip chains keep RGBA32F storage.
 For full FLOAT input precision, use an `.exr` with `CRUST_TEX_STREAM=0`
 to preload level zero and let CUDA generate the mipmaps. Keep streaming
 enabled for `.tx`. Reading the pyramid requires no OIIO metadata. The
@@ -390,7 +402,10 @@ all lower levels. In the JSON profile, `texture_base_read` and
 The `mipmap` kernel measures only GPU-generated reductions.
 
 Large preloaded power-of-two tiles (at least 16,384 texels) with supported byte or
-float layouts upload in row batches. CUDA expands them into linear RGBA32F.
+float layouts upload in row batches. CUDA packs byte images into RGBA8
+with a 256-entry RGB transfer table per tile. The sampler decodes each
+neighbour before filtering in linear float. Preloaded float images and
+CUDA-generated mip levels retain RGBA32F precision.
 Other layouts, including byte maps needing a gamut matrix, use CPU sampling.
 Filtered CPU bakes build their CPU mipmaps on first use. See the
 [texture import measurements](reports/texture-import.md).
@@ -408,7 +423,9 @@ current CUDA device. It reserves the accumulation buffer and tile lists,
 then leaves 2% of the remainder for the driver and desktop. The MaterialX
 budget covers texture data, mipmaps, upload scratch space, tile descriptors
 and baked parameters.
-Five 4096×4096 RGBA32F tiles with mipmaps need about 1.67 GiB. If the scene
+Five 4096×4096 tiles with mipmaps need about 1.67 GiB at RGBA32F,
+747 MiB for preloaded byte images with generated float mips, or 427 MiB
+for raw RGBA8 pyramids. If the scene
 exceeds the budget, the error shows required and available memory. Lower
 `CRUST_TEX_MAX` for images or `--bake-size` for the UV fallback. Preloaded textures
 must also fit in host RAM during import. The complete atlas remains resident

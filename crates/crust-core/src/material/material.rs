@@ -193,6 +193,11 @@ pub trait Material: Send + Sync {
         None
     }
 
+    /// Resolved preview inputs for static scene export.
+    fn preview_surface(&self) -> Option<&super::PreviewSurface> {
+        None
+    }
+
     /// Compiled pattern and closure graph for non-CPU backends.
     fn materialx_graph(&self) -> Option<(&crust_mtlx::Program, &crust_mtlx::Closures)> {
         None

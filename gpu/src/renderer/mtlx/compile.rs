@@ -90,6 +90,7 @@ impl Atlas {
                 offset
             };
             self.tiles.push(Tile {
+                format: 0,
                 number,
                 next: 0,
                 width: width as u32,

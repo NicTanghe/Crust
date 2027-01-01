@@ -413,6 +413,19 @@ impl Texture2D for StreamingTexture {
             .collect()
     }
 
+    fn mip_format(&self) -> crust_core::mtlx::MipFormat {
+        use crust_core::mtlx::MipFormat;
+        if self.gamut.is_some() {
+            MipFormat::Float
+        } else if self.linear {
+            MipFormat::Half
+        } else if !self.space.has_curve() {
+            MipFormat::Unorm8
+        } else {
+            MipFormat::Float
+        }
+    }
+
     fn mip_size(&self, number: u32, level: usize) -> Option<(usize, usize)> {
         let li = self.upload_chart(number, level)?.file.levels().get(level)?;
         Some((li.width, li.height))

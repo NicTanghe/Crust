@@ -187,7 +187,8 @@ pub(super) fn check_authored(
             .type_name()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let mut mtlx = false;
+        let mut graph = false;
+        let mut preview = false;
         match kind.as_str() {
             "" | "Scope" | "Xform" | "NodeGraph" | "Mesh" | "Sphere" | "Camera" | "Material"
             | "RenderSettings" | "RenderProduct" | "RenderVar" | "SphereLight" | "RectLight"
@@ -211,8 +212,10 @@ pub(super) fn check_authored(
                     .get::<Token>()
                     .map_err(|e| e.to_string())?
                     .unwrap_or_default();
-                mtlx = id.as_str().starts_with("ND_");
-                if !mtlx && !matches!(id.as_str(), "crust:openpbr" | "UsdPreviewSurface") {
+                preview = id.as_str() == "UsdPreviewSurface";
+                graph = id.as_str().starts_with("ND_")
+                    || matches!(id.as_str(), "UsdUVTexture" | "UsdPrimvarReader_float2");
+                if !graph && !preview && id.as_str() != "crust:openpbr" {
                     return Err(format!("{path}: unsupported shader {id}"));
                 }
             }
@@ -257,7 +260,21 @@ pub(super) fn check_authored(
             {
                 return Err(format!("{path}: unsupported property {key}"));
             }
-            if !mtlx && kind.as_str() == "Shader" && key.starts_with("inputs:") {
+            if !graph && kind.as_str() == "Shader" && key.starts_with("inputs:") {
+                if preview
+                    && matches!(
+                        key,
+                        "inputs:diffuseColor"
+                            | "inputs:metallic"
+                            | "inputs:roughness"
+                            | "inputs:normal"
+                            | "inputs:clearcoat"
+                            | "inputs:clearcoatRoughness"
+                            | "inputs:ior"
+                    )
+                {
+                    continue;
+                }
                 if prim
                     .attribute(name.clone())
                     .has_authored_connections()
@@ -388,6 +405,14 @@ pub(super) fn capture(
                 ));
             }
         };
+        if let Some(preview) = world.material(id).preview_surface() {
+            surfaces.push(Surface {
+                geometry_id: id,
+                shape,
+                material: Shading::MaterialX(Box::new(preview.snapshot_graph()?)),
+            });
+            continue;
+        }
         if let Some((program, closures)) = world.material(id).materialx_graph() {
             surfaces.push(Surface {
                 geometry_id: id,

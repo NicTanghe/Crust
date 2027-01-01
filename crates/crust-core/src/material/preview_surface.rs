@@ -424,7 +424,13 @@ impl PreviewSurface {
     }
 }
 
+mod snapshot;
+
 impl PatternMaterial for PreviewSurface {
+    fn pattern_preview(&self) -> Option<&PreviewSurface> {
+        Some(self)
+    }
+
     fn pattern_kind(&self) -> &'static str {
         "UsdPreviewSurface (textured)"
     }

@@ -23,6 +23,14 @@ pub enum ImagePixels<'a> {
     },
 }
 
+/// Narrowest lossless representation of the decoded, working-space mip rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MipFormat {
+    Unorm8,
+    Half,
+    Float,
+}
+
 /// A UV-addressed texture the host has opened and can sample.
 ///
 /// The compiled [`crate::Program`] holds `Arc<dyn Texture>` handles and calls
@@ -46,6 +54,12 @@ pub trait Texture: Send + Sync {
     /// match image_tiles. Only offer levels filtered in linear light.
     fn mip_size(&self, _number: u32, _level: usize) -> Option<(usize, usize)> {
         None
+    }
+
+    /// Keep transformed samples at full precision unless the reader can
+    /// guarantee every channel survives a narrower representation.
+    fn mip_format(&self) -> MipFormat {
+        MipFormat::Float
     }
 
     /// Fill complete rows in increasing V order with working-space RGBA.
