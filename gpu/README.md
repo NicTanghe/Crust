@@ -28,6 +28,7 @@ mode selection until the RGB renderer is working.
 | MaterialX opacity | Any-hit traversal and conservative software opacity micromaps |
 | MaterialX graph evaluation | Last-use slot allocation, common expression reuse and GPU spill storage |
 | AOVs | Beauty, direct, albedo, normal, UV, diffuse and specular |
+| Image output | Linear float32 OpenEXR or 8-bit PNG, one RGB pass per file |
 | Specialised GPU shader compilation | Later. Compile frequently used MaterialX graphs into dedicated GPU code and retain the interpreter for other graphs. |
 | Spectral rendering | After RGB validation |
 | Dispersion from wavelength-dependent refractive indices | Planned for the spectral renderer |
@@ -77,7 +78,7 @@ tone mapping and sRGB encoding.
 
 With fixed sampling and `--preview`, the window updates every eight samples and continues until
 you press **Esc** or close it. The title shows the accumulated samples per pixel.
-With `--output` it saves one RGB PNG at the requested sample count and
+With `--output` it saves one RGB PNG or EXR at the requested sample count and
 continues refining the preview. Closing early skips the snapshot. Without
 `--preview` the render stops at the requested count.
 
@@ -140,12 +141,12 @@ Separate transmission-only lobes, thin walls,
 thin films, volumes, hair, sheen, subsurface and arbitrary
 primvar inputs are outside this subset.
 
-Choose one pass per run with `--aov`. Each can be previewed or saved as RGB PNG.
+Choose one pass per run with `--aov`. Each can be previewed or saved as RGB PNG or EXR.
 
 | Pass | Output |
 |---|---|
 | `beauty` (default), `direct` | Full render or direct lighting |
-| `albedo` | Base colour diagnostic, sRGB encoded without exposure |
+| `albedo` | Base colour without exposure, sRGB encoded for display only |
 | `normal` | World-space shading normal remapped from [−1, 1] to [0, 1] |
 | `uv` | Fractional MaterialX U and V in red and green |
 | `diffuse`, `specular` | Lighting split by first scattering event, with glass in specular |
@@ -154,6 +155,33 @@ The last two passes exclude directly visible emitters and background.
 Combine contributions in linear space before tone mapping. Adding the two
 display PNGs will give an incorrect result. Mixed materials can need multiple
 samples even for the diagnostic passes.
+
+## Linear OpenEXR output
+
+```bash
+cargo oxide run -- -i ../samples/cornellbox_guided.usda --sampler sobolBn --split 4 --spp 256 -o target/beauty.exr
+```
+
+The suffix selects the format. EXR writes RGB as 32-bit floats with
+lossless ZIP16 scanline compression. Lighting passes include the camera's
+linear exposure scale in Rec.709. The EXR writer skips Reinhard tone mapping,
+sRGB conversion and clipping. Diagnostic passes keep their existing values
+without exposure, including the normal remap described above. The preview
+keeps its display transform, even when saving EXR. Both formats divide by
+each pixel's actual sample count. Each run writes only the requested file.
+
+Use `--linear` in the benchmark tool to measure linear RGB RMSE with
+`crust diff`. Build the CPU CLI once from the repository root with
+`cargo build --release --bin crust` or put it on PATH. From `gpu/` with
+a current GPU release binary, run
+
+```bash
+python3 tools/bench_adaptive.py ../samples/rectlight.usda --linear --spp 64 --runs 3
+```
+
+Use `--reference path/to/reference.exr` for an existing reference with
+matching dimensions, exposure and pass. The timing includes file output.
+The separate roulette sweep keeps its PNG metrics for resumable runs.
 
 ## MaterialX opacity and cutouts
 
@@ -514,8 +542,8 @@ order so Sobol stratification does not separate the groups systematically. This 
 stable colour edge as noise. A failed check resets the tile. Retirement
 requires passing again at least eight samples after the first success.
 
-The preview and PNG use the actual sample count for each tile. A live
-preview can continue past the PNG snapshot. If all tiles converge first,
+The preview and saved image use the actual sample count for each tile. A live
+preview can continue past the requested snapshot. If all tiles converge first,
 the renderer saves the snapshot early and keeps the window open without
 tracing more rays. Toggling direct lighting in a beauty preview keeps the
 beauty sampling decisions.

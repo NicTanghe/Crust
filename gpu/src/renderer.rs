@@ -23,6 +23,7 @@ pub(crate) mod mtlx;
 pub(crate) use material::Material;
 use mtlx::{Atlas, Chart, Instruction, Maps, Node as GraphNode, Param, Tile, Value};
 mod ggx;
+mod output;
 pub(crate) mod roulette;
 pub(crate) mod sampler;
 mod split;
@@ -321,7 +322,7 @@ mod kernels {
 }
 
 // The callback controls the lifetime of the render. The GPU buffers live
-// across frames, and only displayed frames or the requested PNG are read back.
+// across frames, and only displayed frames or the requested snapshot are read back.
 #[cfg(test)]
 fn render_frames(
     s: crate::scene::Fixture,
@@ -683,7 +684,7 @@ fn progressive(
                 } else if *first == 0 {
                     *first = end;
                 }
-                // A short batch at a PNG boundary cannot confirm a tile early.
+                // A short batch at a snapshot boundary cannot confirm a tile early.
                 *first == 0 || end - *first < 8
             });
             if !ids.is_empty() && ids.len() != active.len() && (live || end < target) {
@@ -719,6 +720,7 @@ pub fn run(
     bake_size: u32,
     portals: &[Portal],
 ) -> Result<()> {
+    let output = output.map(output::Output::parse).transpose()?;
     let crate::scene::Scene {
         settings: mut s,
         adaptive: defaults,
@@ -845,15 +847,11 @@ pub fn run(
             } else {
                 s.exposure
             };
-            let colors = |direct| {
-                pixels
-                    .iter()
-                    .enumerate()
-                    .map(move |(i, p)| p.average(divisor(i), direct) * exposure)
-            };
+            let pixel = |i: usize, direct| pixels[i].average(divisor(i), direct) * exposure;
+            let colors = |direct| (0..pixels.len()).map(move |i| pixel(i, direct));
             if samples == u64::from(s.samples) || (done && samples < u64::from(s.samples)) {
-                if let Some(path) = output {
-                    crate::preview::save_png(colors(false), s.width, s.height, path, aov)?;
+                if let Some(output) = output {
+                    output.save(s.width, s.height, aov, |i| pixel(i, false))?;
                 }
             }
             if let Some(view) = &mut window {

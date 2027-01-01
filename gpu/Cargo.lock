@@ -273,6 +273,7 @@ dependencies = [
  "cuda-core",
  "cuda-device",
  "cuda-host",
+ "exr",
  "minifb",
  "openqmc-rs",
  "openusd",

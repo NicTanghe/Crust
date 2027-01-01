@@ -121,10 +121,10 @@ fn main() -> Result<()> {
                 })
             }
             "--preview" => preview = true,
-            "-o" | "--output" => output = Some(args.next().ok_or("missing PNG path")?),
+            "-o" | "--output" => output = Some(args.next().ok_or("missing PNG or EXR path")?),
             "--help" | "-h" => {
                 println!(
-                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--rr off|throughput|variance] [--rr-depth N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png]\nPreview continues until closed. --spp sets the PNG snapshot or headless render count.\nRussian roulette defaults to off for max depth 1–8 and throughput after 8 bounces for max depth 9+.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
+                    "cargo oxide run -- -i scene.usda [--preview] [--bake-size N] [--aov beauty|albedo|normal|uv|diffuse|specular|direct] [--portal x,y,z,ux,uy,uz,vx,vy,vz] [--split 1..8] [--sampler pcg|sobol|sobolBn] [--sampling mis|light|bsdf] [--vndf bounded|cap] [--bvh msah|greedy|unmerged] [--spp N] [--rr off|throughput|variance] [--rr-depth N] [--adaptive] [--min-spp N] [--threshold R] [-o image.png|image.exr]\nPreview continues until closed. --spp sets the snapshot or headless render count.\nRussian roulette defaults to off for max depth 1–8 and throughput after 8 bounces for max depth 9+.\nAdaptive sampling uses USD defaults. Either override enables it. Threshold 0 disables it.\nWithout -i, run the gradient or select --intervals."
                 );
                 return Ok(());
             }
