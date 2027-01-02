@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import statistics
 import subprocess
+import time
 
 CASES = [(size, name) for size in (64, 256, 512) for name in ("smoke", "explosion")]
 
@@ -44,28 +45,36 @@ def render(args):
             # A failed rerun must never leave a stale render in a report.
             stem.with_suffix(".json").unlink(missing_ok=True)
             stem.with_suffix(".exr").unlink(missing_ok=True)
+            stem.with_suffix(".ms").unlink(missing_ok=True)
             with stem.with_suffix(".log").open("w") as log:
+                start = time.perf_counter()
                 subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+                elapsed = (time.perf_counter() - start) * 1000
+            # Include the parent process and any handoff to a specialized build.
+            stem.with_suffix(".ms").write_text(str(elapsed))
 
 
 def report(args):
     import numpy as np
     import OpenEXR
 
-    print("case,mode,kernel_ms,wall_ms,import_ms,buffers_bytes,mean_Y,noise_Y")
+    print("case,mode,kernel_ms,wall_ms,import_ms,buffers_bytes,mean_Y,noise_Y,tracker,process_ms")
     for size, name in cases(args):
-        for mode in ("baseline", "global", "brick", "hierarchy"):
+        for mode in ("baseline", "global", "brick", "hierarchy", "auto"):
             directory = args.root / mode
             if not (directory / f"{name}-{size}-0.json").exists():
                 continue
             if any(not (directory / f"{name}-{size}-{frame}.{ext}").exists()
                    for frame in range(args.frames) for ext in ("json", "exr")):
                 raise ValueError(f"Incomplete run for {name}-{size} in {directory}")
-            timings, images = [], []
+            timings, images, elapsed, trackers = [], [], [], set()
             for frame in range(args.frames):
                 stem = directory / f"{name}-{size}-{frame}"
                 p = json.loads(stem.with_suffix(".json").read_text())
                 assert p["target_spp"] == args.spp
+                trackers.add(p.get("vdb_tracker", "unknown") or "none")
+                if stem.with_suffix(".ms").exists():
+                    elapsed.append(float(stem.with_suffix(".ms").read_text()))
                 timings.append([p["kernel_ms"], p["wall_ms"], p["host"]["usd_import"]["total_ms"], p["render_buffer_bytes"]])
                 with OpenEXR.File(str(stem.with_suffix(".exr"))) as exr:
                     rgb = exr.channels()["RGB"].pixels
@@ -73,13 +82,16 @@ def report(args):
             assert np.isfinite(images).all()
             ms = [round(statistics.median(x), 3) for x in zip(*timings)]
             print(f"{name}-{size}", directory.name, *ms, round(np.mean(images), 6),
-                  round(np.sqrt(np.var(images, axis=0, ddof=1).mean()), 6), sep=",")
+                  round(np.sqrt(np.var(images, axis=0, ddof=1).mean()), 6),
+                  "+".join(sorted(trackers)),
+                  round(statistics.median(elapsed), 3) if len(elapsed) == args.frames else "",
+                  sep=",")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("target/dda"))
-    parser.add_argument("--mode", choices=["baseline", "global", "brick", "hierarchy"], default="brick")
+    parser.add_argument("--mode", choices=["baseline", "global", "brick", "hierarchy", "auto"], default="brick")
     parser.add_argument("--binary", type=Path, default=Path("target/release/crust-gpu"))
     parser.add_argument("--spp", type=int, default=32)
     parser.add_argument("--frames", type=int, default=3)

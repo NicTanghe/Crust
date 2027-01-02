@@ -8,8 +8,8 @@ pub(super) struct Grid {
     pub pages_y: u32,
     pub stride: u32,
     pub majorant: f32,
-    #[cfg(feature = "vdb-bricks")]
     pub bounds: u32,
+    pub hierarchy: u32,
 }
 const ONE: Vec3 = Vec3::new(1., 1., 1.);
 impl Grid {
@@ -19,11 +19,10 @@ impl Grid {
         pages_y: 0,
         stride: 0,
         majorant: 0.,
-        #[cfg(feature = "vdb-bricks")]
         bounds: 0,
+        hierarchy: 0,
     };
 
-    #[cfg(feature = "vdb-bricks")]
     #[inline]
     pub(super) fn pages_z(self) -> u32 {
         ((self.half.z * 2.) as u32 >> 3) + 1
@@ -100,26 +99,32 @@ impl Fog {
         if b <= a {
             return None;
         }
-        #[cfg(feature = "vdb-bricks")]
-        let mut walk = super::dda::Walk::new(self, ray, a, b);
-        #[cfg(not(feature = "vdb-bricks"))]
-        let inv = 1. / self.grid.majorant;
+        // An explicit feature fixes the algorithm at compile time. In the
+        // normal build, zero bounds select the original global tracker.
+        let mut walk = if cfg!(feature = "vdb-bricks")
+            || (!cfg!(feature = "vdb-global") && self.grid.bounds != 0)
+        {
+            Some(super::dda::Walk::new(self, ray, a, b))
+        } else {
+            None
+        };
+        let global_inv = 1. / self.grid.majorant;
         let scatter = self.sigma_s.x.max(self.sigma_s.y).max(self.sigma_s.z);
         let mut distance = 0.;
         loop {
             let tau = -(1. - random(seed)).ln();
-            #[cfg(feature = "vdb-bricks")]
-            let inv = match walk.candidate(self.grid, data, &mut distance, tau) {
-                Some(inv) => inv,
-                None => return None,
-            };
-            #[cfg(not(feature = "vdb-bricks"))]
-            {
-                distance += tau * inv;
+            let inv = if let Some(cursor) = &mut walk {
+                match cursor.candidate(self.grid, data, &mut distance, tau) {
+                    Some(inv) => inv,
+                    None => return None,
+                }
+            } else {
+                distance += tau * global_inv;
                 if distance >= b - a {
                     return None;
                 }
-            }
+                global_inv
+            };
             let t = a + distance;
             let p = self.local(ray.at(t));
             let (density, source) = if SHADOW {
@@ -267,15 +272,11 @@ mod tests {
                 pages_y: 1,
                 stride: 4,
                 majorant: 1.,
-                #[cfg(feature = "vdb-bricks")]
                 bounds: 1,
+                hierarchy: 0,
             },
         };
-        let mut data = if cfg!(feature = "vdb-bricks") {
-            vec![2, 1f32.to_bits()]
-        } else {
-            vec![1]
-        };
+        let mut data = vec![2, 1f32.to_bits()];
         for _ in 0..512 {
             data.extend([1f32.to_bits(), 2f32.to_bits(), 0, 0]);
         }
@@ -307,8 +308,8 @@ mod tests {
             pages_y: 1,
             stride: 1,
             majorant: 1.,
-            #[cfg(feature = "vdb-bricks")]
             bounds: 0,
+            hierarchy: 0,
         };
         let mut data = vec![0, 2];
         data.resize(514, 1f32.to_bits());

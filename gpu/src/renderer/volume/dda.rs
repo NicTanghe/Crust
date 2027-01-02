@@ -34,7 +34,6 @@ impl Axis {
 
     // Number of internal planes before reaching the far face of
     // the aligned empty node, measured in the direction of travel.
-    #[cfg(feature = "vdb-hierarchy")]
     #[inline]
     fn internal(self, mask: u32) -> u32 {
         if self.step > 0 {
@@ -44,7 +43,6 @@ impl Axis {
         }
     }
 
-    #[cfg(feature = "vdb-hierarchy")]
     #[inline]
     fn exit(self, mask: u32) -> f32 {
         if self.step == 0 {
@@ -53,7 +51,6 @@ impl Axis {
         self.next + self.delta * self.internal(mask) as f32
     }
 
-    #[cfg(feature = "vdb-hierarchy")]
     #[inline]
     fn jump(&mut self, stop: f32, mask: u32, size: u32) {
         if self.next > stop {
@@ -135,8 +132,8 @@ impl Walk {
             let stop = self.x.next.min(self.y.next).min(self.z.next).min(self.end);
             let page = self.x.cell + grid.pages_x * (self.y.cell + grid.pages_y * self.z.cell);
             let word = data[(grid.bounds + page) as usize];
-            #[cfg(feature = "vdb-hierarchy")]
-            if word >> 31 != 0 {
+            if (cfg!(feature = "vdb-hierarchy") || !cfg!(feature = "vdb-bricks")) && word >> 31 != 0
+            {
                 let mask = word & 0x7fff_ffff;
                 let exit = self
                     .x
@@ -184,6 +181,7 @@ mod tests {
             stride: 1,
             majorant: 2.,
             bounds: 3,
+            hierarchy: 0,
         }
     }
 
@@ -238,7 +236,7 @@ mod tests {
         assert_eq!(walk.candidate(g, &data, &mut t, 1.), None);
     }
 
-    #[cfg(feature = "vdb-hierarchy")]
+    #[cfg(any(feature = "vdb-hierarchy", not(feature = "vdb-bricks")))]
     #[test]
     fn hierarchical_jumps_match_individual_brick_crossings() {
         use super::super::import::mark_empty_nodes;
@@ -251,6 +249,7 @@ mod tests {
             stride: 1,
             majorant: 2.,
             bounds: count,
+            hierarchy: 1,
         };
         let mut flat = vec![0; (count * 2) as usize];
         for z in 0..nz {

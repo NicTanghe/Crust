@@ -1,5 +1,5 @@
 //! CPU conversion from OpenVDB trees to a CUDA brick directory and payload.
-use super::{Fog, Grid};
+use super::{Fog, Grid, Tracker};
 use crate::{Result, vec3::Vec3};
 use crust_core::snapshot::{Field, VdbVolume, blackbody_rgb};
 use glam::{Mat4, Vec3 as V};
@@ -36,7 +36,7 @@ impl Fog {
         let density = read(&v.density)?;
         let transform = index_transform(&density);
         let mut bbox = density.eval_active_voxel_bbox();
-        let fire = if let Some(f) = v.fire {
+        let fire = if let Some(f) = &v.fire {
             let temp = read(&f.temperature)?;
             let flame = read(&f.flame)?;
             if index_transform(&temp) != transform || index_transform(&flame) != transform {
@@ -69,13 +69,14 @@ impl Fog {
         if dims.iter().any(|&n| n > 1 << 24) {
             return Err("VDB extent exceeds f32 voxel precision".into());
         }
+        let tracker = super::auto::select(dims, transform * v.world_to_local, &v, &density);
         let pages = dims.map(|n| n.div_ceil(8));
         let count = pages
             .into_iter()
             .try_fold(1u32, u32::checked_mul)
             .ok_or("VDB brick directory exceeds u32")?;
         let stride = if fire.is_some() { 4 } else { 1 };
-        let bricks = cfg!(feature = "vdb-bricks");
+        let bricks = tracker != Tracker::Global;
         let bounds = if bricks { count } else { 0 };
         let header = count
             .checked_add(bounds)
@@ -176,15 +177,17 @@ impl Fog {
             };
             *word = rate.to_bits();
         }
-        #[cfg(feature = "vdb-hierarchy")]
-        mark_empty_nodes(&mut data[count as usize..header], pages);
+        if tracker == Tracker::Hierarchy {
+            mark_empty_nodes(&mut data[count as usize..header], pages);
+        }
         let vec = |a: V| Vec3::new(a.x, a.y, a.z);
         eprintln!(
-            "OpenVDB | {:?} | {} occupied bricks | {} bytes | majorant {}",
+            "OpenVDB | {:?} | {} occupied bricks | {} bytes | majorant {} | tracker {:?}",
             dims,
             (data.len() - header) / (512 * stride),
             data.len() * 4,
-            majorant
+            majorant,
+            tracker
         );
         Ok((
             Self {
@@ -199,8 +202,8 @@ impl Fog {
                     pages_y: pages[1],
                     stride: stride as u32,
                     majorant,
-                    #[cfg(feature = "vdb-bricks")]
                     bounds,
+                    hierarchy: u32::from(tracker == Tracker::Hierarchy),
                 },
             },
             data,
@@ -212,7 +215,6 @@ impl Fog {
 /// A negative sign bit marks an empty cube, with side length minus one
 /// in the remaining bits. Partial cubes at the grid boundary are clipped
 /// by the ray interval. No node pointers or extra device buffers are needed.
-#[cfg(feature = "vdb-hierarchy")]
 pub(super) fn mark_empty_nodes(bounds: &mut [u32], [nx, ny, nz]: [u32; 3]) {
     let mut width = 2;
     while width / 2 < nx.max(ny).max(nz) {

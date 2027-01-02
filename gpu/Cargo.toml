@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [features]
+vdb-global = []
 vdb-bricks = []
 vdb-hierarchy = ["vdb-bricks"]
 

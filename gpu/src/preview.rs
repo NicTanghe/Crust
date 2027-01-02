@@ -118,10 +118,20 @@ pub fn save_png(
     Ok(())
 }
 
+// The window stays on its own thread so that even a cold CUDA module
+// load cannot block X11 expose, resize and close events.
+use std::sync::mpsc::{self, TryRecvError};
+
+struct Frame {
+    pixels: Vec<u32>,
+    title: String,
+}
+
+type Reply = Result<(Vec<u32>, bool), String>;
+
 pub struct RenderWindow {
-    window: Window,
-    width: usize,
-    height: usize,
+    frames: mpsc::Sender<Frame>,
+    replies: mpsc::Receiver<Reply>,
     name: String,
     pixels: Vec<u32>,
     pub direct: bool,
@@ -130,25 +140,25 @@ pub struct RenderWindow {
 
 impl RenderWindow {
     pub fn new(width: u32, height: u32, name: String, pass: u32) -> crate::Result<Self> {
-        let (width, height) = (width as usize, height as usize);
-        let mut window = Window::new(
-            "Crust GPU | Starting…",
-            width,
-            height,
-            WindowOptions {
-                resize: true,
-                scale_mode: minifb::ScaleMode::AspectRatioStretch,
-                ..Default::default()
-            },
-        )?;
-        window.set_target_fps(60);
+        let (frames, input) = mpsc::channel();
+        let (output, replies) = mpsc::channel();
+        let title = format!("Crust GPU | {name} | Preparing first frame");
+        std::thread::Builder::new()
+            .name("preview".into())
+            .spawn(move || {
+                if let Err(error) = display(width as usize, height as usize, title, input, &output)
+                {
+                    let _ = output.send(Err(error.to_string()));
+                }
+            })?;
+        // Report display errors before starting expensive GPU initialization.
+        let (pixels, direct) = replies.recv()??;
         Ok(Self {
-            window,
-            width,
-            height,
+            frames,
+            replies,
             name,
-            pixels: Vec::with_capacity(width * height),
-            direct: false,
+            pixels,
+            direct,
             pass,
         })
     }
@@ -170,15 +180,85 @@ impl RenderWindow {
         } else {
             "Full RGB"
         };
-        self.window.set_title(&format!(
+        let title = format!(
             "Crust GPU | {} | {samples} spp | {mode} | Esc close",
             self.name
-        ));
-        self.window
-            .update_with_buffer(&self.pixels, self.width, self.height)?;
-        if self.pass == 0 && self.window.is_key_pressed(Key::D, minifb::KeyRepeat::No) {
-            self.direct = !self.direct;
+        );
+        // Wait for the previous buffer to be recycled before sending another
+        // frame. Disconnecting either channel closes the preview.
+        let _ = self.frames.send(Frame {
+            pixels: std::mem::take(&mut self.pixels),
+            title,
+        });
+        let Ok(reply) = self.replies.recv() else {
+            return Ok(false);
+        };
+        let (pixels, direct) = reply?;
+        self.pixels = pixels;
+        self.direct = self.pass == 0 && direct;
+        Ok(true)
+    }
+}
+
+fn display(
+    width: usize,
+    height: usize,
+    title: String,
+    input: mpsc::Receiver<Frame>,
+    output: &mpsc::Sender<Reply>,
+) -> crate::Result<()> {
+    let mut window = Window::new(
+        &title,
+        width,
+        height,
+        WindowOptions {
+            resize: true,
+            scale_mode: minifb::ScaleMode::AspectRatioStretch,
+            ..Default::default()
+        },
+    )?;
+    window.set_target_fps(60);
+    let mut pixels = vec![0x18202c; width * height];
+    let mut direct = false;
+    let start = std::time::Instant::now();
+    let mut loading = true;
+    let mut recycle = Some(Vec::with_capacity(width * height));
+    loop {
+        match input.try_recv() {
+            Ok(frame) => {
+                loading = false;
+                window.set_title(&frame.title);
+                recycle = Some(std::mem::replace(&mut pixels, frame.pixels));
+            }
+            Err(TryRecvError::Disconnected) => return Ok(()),
+            Err(TryRecvError::Empty) => {}
         }
-        Ok(self.window.is_open() && !self.window.is_key_down(Key::Escape))
+        if loading {
+            let elapsed = start.elapsed();
+            window.set_title(&format!("{title} | {}s | Esc close", elapsed.as_secs()));
+            // Indeterminate activity indicator, independent of sample progress.
+            let span = (width / 3).clamp(1, 320);
+            let left = (width - span) / 2;
+            let phase = (elapsed.as_secs_f32() * 4.).sin() * 0.5 + 0.5;
+            let length = (span / 4).max(1);
+            let x = ((span - length) as f32 * phase) as usize;
+            for y in height / 2..(height / 2 + 5).min(height) {
+                let i = y * width + left;
+                pixels[i..i + span].fill(0x394659);
+                pixels[i + x..i + x + length].fill(0x58c6ef);
+            }
+        }
+        window.update_with_buffer(&pixels, width, height)?;
+        if !window.is_open() || window.is_key_down(Key::Escape) {
+            return Ok(());
+        }
+        if !loading && window.is_key_pressed(Key::D, minifb::KeyRepeat::No) {
+            direct = !direct;
+        }
+        if let Some(old) = recycle.take() {
+            if output.send(Ok((old, direct))).is_err() {
+                return Ok(());
+            }
+        }
     }
 }

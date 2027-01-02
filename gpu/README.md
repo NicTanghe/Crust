@@ -148,15 +148,21 @@ conversion uses Crust's unit-luminance approximation (1,000–15,000 K).
 
 CUDA samples trilinearly from occupied 8×8×8 bricks with a dense directory.
 Path segments use weighted delta tracking, shadow rays use ratio tracking,
-and emissive voxels contribute at tracking candidates. By default each
-volume uses one global extinction bound. For optically thick smoke, try
-the experimental per-brick bounds and empty-space skipping with
-`cargo oxide run --features vdb-bricks -- -i ../samples/vdb/cornellbox_smoke.usda --preview`.
-See [tracking benchmarks](reports/vdb-tracking.md) before enabling this build
-for other scenes. For widely separated, optically thick regions, try
-`--features vdb-hierarchy` in place of `--features vdb-bricks`. This
-[experimental hierarchy](reports/vdb-hierarchy.md) jumps across groups of
-empty bricks and costs extra work on compact plumes.
+and emissive voxels contribute at tracking candidates. The default build chooses
+global tracking, flat brick tracking or hierarchical empty-space skipping
+during import. It uses global tracking for emissive volumes. Dense smoke
+can benefit from brick bounds, especially when high-density regions are
+widely separated. The OpenVDB log and the `vdb_tracker` profile field show
+the selected tracker.
+
+See the [selection report](reports/vdb-auto.md) for the heuristic and
+measurements. To force a tracker at compile time, pass one of
+`--features vdb-global`, `--features vdb-bricks` or
+`--features vdb-hierarchy` before the argument separator. For example,
+
+```fish
+cargo oxide run --features vdb-global -- -i ../samples/vdb/cornellbox_smoke.usda --preview
+```
 
 Volume emission is discovered along paths and has no separate light sampler.
 

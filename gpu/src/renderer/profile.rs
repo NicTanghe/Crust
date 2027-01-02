@@ -196,6 +196,7 @@ impl Profile {
         );
         if let Some(path) = path {
             let data = json!({
+                "vdb_tracker":settings.fog.tracker(),
                 "transport_kernel":state.transport,"scene":scene,"device":state.device,"width":width,"height":height,
                 "args":std::env::args().skip(1).collect::<Vec<_>>(),
                 "target_spp":settings.samples,"max_depth":settings.depth,"sampler":sampler,

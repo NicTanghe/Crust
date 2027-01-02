@@ -1,5 +1,5 @@
 //! Homogeneous fog or a sparse OpenVDB medium. Ray parameters and extinction use world units.
-#[cfg(feature = "vdb-bricks")]
+mod auto;
 mod dda;
 mod import;
 mod tracking;
@@ -8,6 +8,7 @@ use super::{
     transport::{around, product, random},
 };
 use crate::{ray::Ray, vec3::Vec3};
+use auto::Tracker;
 use tracking::Grid;
 
 #[repr(C)]
@@ -22,6 +23,20 @@ pub(crate) struct Fog {
 }
 
 impl Fog {
+    pub(super) fn tracker(self) -> Option<&'static str> {
+        if self.grid.stride == 0 {
+            return None;
+        }
+        if self.grid.bounds != 0 {
+            return Some(if self.grid.hierarchy != 0 {
+                "hierarchy"
+            } else {
+                "brick"
+            });
+        }
+        Some("global")
+    }
+
     pub fn from_snapshot(source: Option<crust_core::snapshot::HomogeneousFog>) -> Self {
         if let Some(v) = source {
             let [x, y, z] = v.sigma_s;

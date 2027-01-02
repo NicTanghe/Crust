@@ -1547,6 +1547,7 @@ pub fn run(
         println!("Live render | D toggles direct lighting | Esc stops rendering");
     }
     let mut window = if preview {
+        println!("Preparing CUDA and rendering the first frame…");
         Some(crate::preview::RenderWindow::new(
             s.width,
             s.height,
