@@ -75,14 +75,37 @@ impl Fog {
             .try_fold(1u32, u32::checked_mul)
             .ok_or("VDB brick directory exceeds u32")?;
         let stride = if fire.is_some() { 4 } else { 1 };
+        let bricks = cfg!(feature = "vdb-bricks");
+        let bounds = if bricks { count } else { 0 };
+        let header = count
+            .checked_add(bounds)
+            .ok_or("VDB header exceeds 32-bit addressing")? as usize;
         let mut data = Vec::<u32>::new();
-        data.try_reserve_exact(count as usize)?;
-        data.resize(count as usize, 0);
+        data.try_reserve_exact(header)?;
+        data.resize(header, 0);
         let mut max_density = 0f32;
         // Directory entries are word offsets. Zero is the empty brick.
         let mut insert = |key: vdb::Coord, values: &[f32]| -> Result<()> {
             let [x, y, z] = std::array::from_fn(|i| key.0[i].abs_diff(origin[i]));
             let page = ((x >> 3) + pages[0] * ((y >> 3) + pages[1] * (z >> 3))) as usize;
+            if bricks {
+                // A sample on a low face also affects the preceding cell
+                // through trilinear filtering, including edges and corners.
+                let value = if values.len() == 1 {
+                    values[0]
+                } else {
+                    f32::INFINITY
+                };
+                for dz in 0..=u32::from(z > 0 && z & 7 == 0) {
+                    for dy in 0..=u32::from(y > 0 && y & 7 == 0) {
+                        for dx in 0..=u32::from(x > 0 && x & 7 == 0) {
+                            let back = dx + pages[0] * (dy + pages[1] * dz);
+                            let bound = &mut data[bounds as usize + page - back as usize];
+                            *bound = (*bound).max(value.to_bits());
+                        }
+                    }
+                }
+            }
             if data[page] == 0 {
                 let end = data.len() + 512 * stride;
                 if end > u32::MAX as usize {
@@ -142,11 +165,22 @@ impl Fog {
         if majorant == 0. {
             return Ok((Self::from_snapshot(None), Vec::new()));
         }
+        for word in &mut data[count as usize..header] {
+            let density = f32::from_bits(*word);
+            // Emission is sampled at candidate locations too. Keep the
+            // global rate wherever a flame can contribute, even in vacuum.
+            let rate = if density.is_infinite() {
+                majorant
+            } else {
+                density * t.max_element()
+            };
+            *word = rate.to_bits();
+        }
         let vec = |a: V| Vec3::new(a.x, a.y, a.z);
         eprintln!(
             "OpenVDB | {:?} | {} occupied bricks | {} bytes | majorant {}",
             dims,
-            (data.len() - count as usize) / (512 * stride),
+            (data.len() - header) / (512 * stride),
             data.len() * 4,
             majorant
         );
@@ -163,6 +197,8 @@ impl Fog {
                     pages_y: pages[1],
                     stride: stride as u32,
                     majorant,
+                    #[cfg(feature = "vdb-bricks")]
+                    bounds,
                 },
             },
             data,

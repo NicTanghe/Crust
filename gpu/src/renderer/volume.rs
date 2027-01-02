@@ -1,4 +1,6 @@
 //! Homogeneous fog or a sparse OpenVDB medium. Ray parameters and extinction use world units.
+#[cfg(feature = "vdb-bricks")]
+mod dda;
 mod import;
 mod tracking;
 use super::{

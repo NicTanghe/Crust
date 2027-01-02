@@ -1,5 +1,6 @@
 """Generate and round-trip the OpenVDB fixtures with Houdini's hython."""
 
+import argparse
 from pathlib import Path
 
 import MaterialX as mx
@@ -8,13 +9,12 @@ import numpy as np
 from pxr import Sdf, Usd, UsdGeom, UsdShade, UsdVol, UsdLux
 
 SAMPLES = Path(__file__).resolve().parents[1] / "samples"
-OUT = SAMPLES / "vdb"
 
 
-def fixtures():
+def fixtures(size):
     # Analytic plume with empty space, off-axis wisps and a denser core.
     # No simulation cache or frame history needed.
-    axis = (np.arange(64, dtype=np.float32) + 0.5) / 16 - 2
+    axis = (np.arange(size, dtype=np.float32) + 0.5) * (4 / size) - 2
     z, y, x = np.meshgrid(axis, axis, axis, indexing="ij", sparse=True)
     h = (y + 2) / 4
     dx = x - 0.42 * np.sin(7 * h) - 0.12 * np.cos(9 * z + 4 * y)
@@ -24,6 +24,7 @@ def fixtures():
     density = core**2 * (1 - h**4) * (0.8 + 0.2 * np.cos(12 * x + 7 * y + 4 * z))
     density[density < 1e-4] = 0
     yield "smoke", {"density": density}
+    del dx, dz, r2, core, density
     # A static fireball with billowing lobes and a cooler, sooty rim.
     noise = sum(np.sin(f*x + 0.7) * np.sin(f*y + 2.1) * np.cos(f*z) / f
                 for f in (3, 6, 12, 24))
@@ -45,7 +46,7 @@ def write_vdb(path, fields, stash, convert):
         n = data.shape[0]
         volume = geo.createVolume(n, n, n, hou.BoundingBox(-2, -2, -2, 2, 2, 2))
         volume.setAttribValue("name", name)
-        volume.setAllVoxelsFromString(data.astype(np.float32).tobytes())
+        volume.setAllVoxelsFromString(data.astype(np.float32, copy=False).tobytes())
     stash.parm("stash").set(geo)
     convert.geometry().saveToFile(str(path))
 
@@ -61,8 +62,11 @@ def write_vdb(path, fields, stash, convert):
         assert grid.activeVoxelCount() == np.count_nonzero(data)
         np.testing.assert_allclose(grid.indexToPos((0, 0, 0)), [-2 + 2 / n] * 3)
         np.testing.assert_allclose(grid.voxelSize(), [4 / n] * 3)
-        values = grid.voxelRangeAsFloat(hou.BoundingBox(0, 0, 0, n, n, n))
-        np.testing.assert_array_equal(values, data.astype(np.float32).ravel())
+        # Avoid materializing hundreds of millions of Python floats at once.
+        for z in range(0, n, 4):
+            end = min(n, z + 4)
+            values = grid.voxelRangeAsFloat(hou.BoundingBox(0, 0, z, n, n, end))
+            np.testing.assert_array_equal(values, data[z:end].astype(np.float32, copy=False).ravel())
         print(path.name, name, grid.activeVoxelCount(), "active voxels")
 
 
@@ -157,13 +161,20 @@ def write_scene(stem, fields):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--size", type=int, default=64)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    if args.size <= 0 or (args.size != 64 and args.out is None):
+        parser.error("Use a positive size and supply --out for alternate resolutions")
+    OUT = (args.out or SAMPLES / "vdb").resolve()
     library = mx.createDocument()
     mx.loadLibraries(mx.getDefaultDataLibraryFolders(), mx.getDefaultDataSearchPath(), library)
-    OUT.mkdir(exist_ok=True)
+    OUT.mkdir(parents=True, exist_ok=True)
     obj = hou.node("/obj").createNode("geo")
     stash = obj.createNode("stash")
     convert = stash.createOutputNode("convertvdb")
     convert.setParms({"conversion": "vdb", "vdbclass": "fog", "tolerance": 0})
-    for stem, fields in fixtures():
+    for stem, fields in fixtures(args.size):
         write_vdb(OUT / (stem + ".vdb"), fields, stash, convert)
         write_scene(stem, fields)

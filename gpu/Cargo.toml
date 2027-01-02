@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+vdb-bricks = []
+
 [dependencies]
 cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
 cuda-host = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }

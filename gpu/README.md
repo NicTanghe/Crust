@@ -148,8 +148,12 @@ conversion uses Crust's unit-luminance approximation (1,000–15,000 K).
 
 CUDA samples trilinearly from occupied 8×8×8 bricks with a dense directory.
 Path segments use weighted delta tracking, shadow rays use ratio tracking,
-and emissive voxels contribute at tracking candidates. There is one global
-extinction bound per volume. Very sparse, high-contrast effects may be slow.
+and emissive voxels contribute at tracking candidates. By default each
+volume uses one global extinction bound. For optically thick smoke, try
+the experimental per-brick bounds and empty-space skipping with
+`cargo oxide run --features vdb-bricks -- -i ../samples/vdb/cornellbox_smoke.usda --preview`.
+See [tracking benchmarks](reports/vdb-tracking.md) before enabling this build
+for other scenes.
 Volume emission is discovered along paths and has no separate light sampler.
 
 Use one static Volume, zero-background float grids sharing an affine

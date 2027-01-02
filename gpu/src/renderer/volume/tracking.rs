@@ -8,6 +8,8 @@ pub(super) struct Grid {
     pub pages_y: u32,
     pub stride: u32,
     pub majorant: f32,
+    #[cfg(feature = "vdb-bricks")]
+    pub bounds: u32,
 }
 const ONE: Vec3 = Vec3::new(1., 1., 1.);
 impl Grid {
@@ -17,7 +19,15 @@ impl Grid {
         pages_y: 0,
         stride: 0,
         majorant: 0.,
+        #[cfg(feature = "vdb-bricks")]
+        bounds: 0,
     };
+
+    #[cfg(feature = "vdb-bricks")]
+    #[inline]
+    pub(super) fn pages_z(self) -> u32 {
+        ((self.half.z * 2.) as u32 >> 3) + 1
+    }
 
     #[inline]
     fn address(self, data: &[u32], x: u32, y: u32, z: u32) -> u32 {
@@ -90,13 +100,25 @@ impl Fog {
         if b <= a {
             return None;
         }
+        #[cfg(feature = "vdb-bricks")]
+        let mut walk = super::dda::Walk::new(self, ray, a, b);
+        #[cfg(not(feature = "vdb-bricks"))]
         let inv = 1. / self.grid.majorant;
         let scatter = self.sigma_s.x.max(self.sigma_s.y).max(self.sigma_s.z);
         let mut distance = 0.;
         loop {
-            distance += -(1. - random(seed)).ln() * inv;
-            if distance >= b - a {
-                return None;
+            let tau = -(1. - random(seed)).ln();
+            #[cfg(feature = "vdb-bricks")]
+            let inv = match walk.candidate(self.grid, data, &mut distance, tau) {
+                Some(inv) => inv,
+                None => return None,
+            };
+            #[cfg(not(feature = "vdb-bricks"))]
+            {
+                distance += tau * inv;
+                if distance >= b - a {
+                    return None;
+                }
             }
             let t = a + distance;
             let p = self.local(ray.at(t));
@@ -185,6 +207,52 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vdb-bricks")]
+    #[test]
+    fn brick_bounds_cover_the_full_trilinear_stencil() -> Result<()> {
+        for name in ["smoke", "explosion"] {
+            let path = format!("../samples/vdb/cornellbox_{name}.usda");
+            let scene = scene::load_full(Path::new(&path), 128)?;
+            let fog = scene.settings.fog;
+            let grid = fog.grid;
+            let data = &scene.voxels;
+            let extinction = fog.sigma_t.x.max(fog.sigma_t.y).max(fog.sigma_t.z);
+            let mut skipped = 0;
+            let mut halo = 0;
+            for page in 0..grid.bounds {
+                let bound = f32::from_bits(data[(grid.bounds + page) as usize]);
+                if bound == 0. {
+                    skipped += 1;
+                }
+                if bound > 0. && data[page as usize] == 0 {
+                    halo += 1;
+                }
+                let x = 8 * (page % grid.pages_x);
+                let y = 8 * ((page / grid.pages_x) % grid.pages_y);
+                let z = 8 * (page / (grid.pages_x * grid.pages_y));
+                for k in z..=(z + 8).min((grid.half.z * 2.) as u32) {
+                    for j in y..=(y + 8).min((grid.half.y * 2.) as u32) {
+                        for i in x..=(x + 8).min((grid.half.x * 2.) as u32) {
+                            let idx = grid.address(data, i, j, k) as usize;
+                            if idx == 0 {
+                                continue;
+                            }
+                            assert!(bound >= extinction * f32::from_bits(data[idx]));
+                            if grid.stride == 4 && data[idx + 1] != 0 {
+                                assert_eq!(bound, grid.majorant);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                skipped > 0 && halo > 0,
+                "{name}: {skipped} empty, {halo} halo"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn ratio_tracking_and_emission_match_a_constant_slab() {
         let fog = Fog {
@@ -199,9 +267,15 @@ mod tests {
                 pages_y: 1,
                 stride: 4,
                 majorant: 1.,
+                #[cfg(feature = "vdb-bricks")]
+                bounds: 1,
             },
         };
-        let mut data = vec![1];
+        let mut data = if cfg!(feature = "vdb-bricks") {
+            vec![2, 1f32.to_bits()]
+        } else {
+            vec![1]
+        };
         for _ in 0..512 {
             data.extend([1f32.to_bits(), 2f32.to_bits(), 0, 0]);
         }
@@ -233,6 +307,8 @@ mod tests {
             pages_y: 1,
             stride: 1,
             majorant: 1.,
+            #[cfg(feature = "vdb-bricks")]
+            bounds: 0,
         };
         let mut data = vec![0, 2];
         data.resize(514, 1f32.to_bits());
