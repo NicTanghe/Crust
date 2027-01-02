@@ -11,11 +11,19 @@ from pxr import Sdf, Usd, UsdGeom, UsdShade, UsdVol, UsdLux
 SAMPLES = Path(__file__).resolve().parents[1] / "samples"
 
 
-def fixtures(size):
+def fixtures(size, sparse_only=False):
     # Analytic plume with empty space, off-axis wisps and a denser core.
     # No simulation cache or frame history needed.
     axis = (np.arange(size, dtype=np.float32) + 0.5) * (4 / size) - 2
     z, y, x = np.meshgrid(axis, axis, axis, indexing="ij", sparse=True)
+    if sparse_only:
+        # Eight small, separated puffs span most of the box. Exercise long
+        # empty ray segments without padding or changing the active bounds.
+        r2 = sum((np.abs(a) - 1.5)**2 for a in (x, y, z))
+        density = np.maximum(1 - r2 / 0.3**2, 0)**2
+        density[density < 1e-4] = 0
+        yield "sparse", {"density": density}
+        return
     h = (y + 2) / 4
     dx = x - 0.42 * np.sin(7 * h) - 0.12 * np.cos(9 * z + 4 * y)
     dz = z - 0.27 * np.cos(11 * h) - 0.1 * np.sin(8 * x - 3 * y)
@@ -164,8 +172,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, default=64)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--sparse-only", action="store_true")
     args = parser.parse_args()
-    if args.size <= 0 or (args.size != 64 and args.out is None):
+    if args.size <= 0 or ((args.size != 64 or args.sparse_only) and args.out is None):
         parser.error("Use a positive size and supply --out for alternate resolutions")
     OUT = (args.out or SAMPLES / "vdb").resolve()
     library = mx.createDocument()
@@ -175,6 +184,6 @@ if __name__ == "__main__":
     stash = obj.createNode("stash")
     convert = stash.createOutputNode("convertvdb")
     convert.setParms({"conversion": "vdb", "vdbclass": "fog", "tolerance": 0})
-    for stem, fields in fixtures(args.size):
+    for stem, fields in fixtures(args.size, args.sparse_only):
         write_vdb(OUT / (stem + ".vdb"), fields, stash, convert)
         write_scene(stem, fields)

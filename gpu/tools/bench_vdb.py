@@ -12,6 +12,8 @@ CASES = [(size, name) for size in (64, 256, 512) for name in ("smoke", "explosio
 
 
 def cases(args):
+    if args.sparse_only:
+        return [(512, "sparse"), (512, "sparse-dense")]
     dense = [(64, "dense")]
     return dense if args.dense_only else CASES + dense
 
@@ -21,11 +23,11 @@ def render(args):
     out.mkdir(parents=True, exist_ok=True)
     for size, name in cases(args):
         folder = Path("../samples/vdb") if size == 64 else args.root / str(size)
-        source = "smoke" if name == "dense" else name
+        source = "smoke" if name == "dense" else name.removesuffix("-dense")
         stage = (folder / f"cornellbox_{source}.usda").read_text()
         asset = (folder / f"{source}.vdb").resolve()
         stage = stage.replace(f"@./{source}.vdb@", f"@{asset}@")
-        if name == "dense":
+        if name in ("dense", "sparse-dense"):
             for old, new in [("(0.8, 0.85, 0.9)", "(16, 17, 18)"),
                              ("(0.4, 0.35, 0.3)", "(8, 7, 6)")]:
                 assert old in stage
@@ -52,7 +54,7 @@ def report(args):
 
     print("case,mode,kernel_ms,wall_ms,import_ms,buffers_bytes,mean_Y,noise_Y")
     for size, name in cases(args):
-        for mode in ("baseline", "global", "brick"):
+        for mode in ("baseline", "global", "brick", "hierarchy"):
             directory = args.root / mode
             if not (directory / f"{name}-{size}-0.json").exists():
                 continue
@@ -77,11 +79,13 @@ def report(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("target/dda"))
-    parser.add_argument("--mode", choices=["baseline", "global", "brick"], default="brick")
+    parser.add_argument("--mode", choices=["baseline", "global", "brick", "hierarchy"], default="brick")
     parser.add_argument("--binary", type=Path, default=Path("target/release/crust-gpu"))
     parser.add_argument("--spp", type=int, default=32)
     parser.add_argument("--frames", type=int, default=3)
-    parser.add_argument("--dense-only", action="store_true")
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--dense-only", action="store_true")
+    subset.add_argument("--sparse-only", action="store_true")
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args()
     if args.frames < 2:

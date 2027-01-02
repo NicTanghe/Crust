@@ -176,6 +176,8 @@ impl Fog {
             };
             *word = rate.to_bits();
         }
+        #[cfg(feature = "vdb-hierarchy")]
+        mark_empty_nodes(&mut data[count as usize..header], pages);
         let vec = |a: V| Vec3::new(a.x, a.y, a.z);
         eprintln!(
             "OpenVDB | {:?} | {} occupied bricks | {} bytes | majorant {}",
@@ -203,5 +205,42 @@ impl Fog {
             },
             data,
         ))
+    }
+}
+
+/// Flatten the empty nodes of an octree into the existing majorant table.
+/// A negative sign bit marks an empty cube, with side length minus one
+/// in the remaining bits. Partial cubes at the grid boundary are clipped
+/// by the ray interval. No node pointers or extra device buffers are needed.
+#[cfg(feature = "vdb-hierarchy")]
+pub(super) fn mark_empty_nodes(bounds: &mut [u32], [nx, ny, nz]: [u32; 3]) {
+    let mut width = 2;
+    while width / 2 < nx.max(ny).max(nz) {
+        let mut found = false;
+        for z in (0..nz).step_by(width as usize) {
+            for y in (0..ny).step_by(width as usize) {
+                for x in (0..nx).step_by(width as usize) {
+                    let rows = (z..nz.min(z + width)).flat_map(|k| {
+                        (y..ny.min(y + width)).map(move |j| {
+                            let start = (x + nx * (j + ny * k)) as usize;
+                            start..start + width.min(nx - x) as usize
+                        })
+                    });
+                    if rows
+                        .clone()
+                        .all(|r| bounds[r].iter().all(|&v| v == 0 || v >> 31 != 0))
+                    {
+                        for r in rows {
+                            bounds[r].fill(0x8000_0000 | (width - 1));
+                        }
+                        found = true;
+                    }
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+        width *= 2;
     }
 }

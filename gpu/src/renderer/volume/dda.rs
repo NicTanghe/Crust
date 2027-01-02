@@ -32,6 +32,51 @@ impl Axis {
         }
     }
 
+    // Number of internal planes before reaching the far face of
+    // the aligned empty node, measured in the direction of travel.
+    #[cfg(feature = "vdb-hierarchy")]
+    #[inline]
+    fn internal(self, mask: u32) -> u32 {
+        if self.step > 0 {
+            !self.cell & mask
+        } else {
+            self.cell & mask
+        }
+    }
+
+    #[cfg(feature = "vdb-hierarchy")]
+    #[inline]
+    fn exit(self, mask: u32) -> f32 {
+        if self.step == 0 {
+            return f32::INFINITY;
+        }
+        self.next + self.delta * self.internal(mask) as f32
+    }
+
+    #[cfg(feature = "vdb-hierarchy")]
+    #[inline]
+    fn jump(&mut self, stop: f32, mask: u32, size: u32) {
+        if self.next > stop {
+            return;
+        }
+        let inner = self.internal(mask);
+        // Force the limiting axis through the face even if division
+        // rounds down. Other axes must stay inside the empty node.
+        let count = if self.exit(mask) <= stop {
+            inner + 1
+        } else {
+            (1 + ((stop - self.next) / self.delta) as u32).min(inner)
+        };
+        let cell = self.cell.wrapping_add((self.step * count as i32) as u32);
+        if cell >= size {
+            self.cell = if self.step > 0 { size - 1 } else { 0 };
+            self.next = f32::INFINITY;
+        } else {
+            self.cell = cell;
+            self.next += self.delta * count as f32;
+        }
+    }
+
     #[inline]
     fn advance(&mut self, end: f32, size: u32) {
         if self.next <= end {
@@ -89,7 +134,25 @@ impl Walk {
             }
             let stop = self.x.next.min(self.y.next).min(self.z.next).min(self.end);
             let page = self.x.cell + grid.pages_x * (self.y.cell + grid.pages_y * self.z.cell);
-            let rate = f32::from_bits(data[(grid.bounds + page) as usize]);
+            let word = data[(grid.bounds + page) as usize];
+            #[cfg(feature = "vdb-hierarchy")]
+            if word >> 31 != 0 {
+                let mask = word & 0x7fff_ffff;
+                let exit = self
+                    .x
+                    .exit(mask)
+                    .min(self.y.exit(mask))
+                    .min(self.z.exit(mask));
+                if exit >= self.end {
+                    return None;
+                }
+                *distance = exit;
+                self.x.jump(exit, mask, grid.pages_x);
+                self.y.jump(exit, mask, grid.pages_y);
+                self.z.jump(exit, mask, grid.pages_z());
+                continue;
+            }
+            let rate = f32::from_bits(word);
             let depth = rate * (stop - *distance).max(0.);
             if tau < depth {
                 let inv = 1. / rate;
@@ -173,5 +236,68 @@ mod tests {
         assert_eq!(walk.candidate(g, &data, &mut t, 0.5), Some(0.5));
         assert_eq!(t, 1.25);
         assert_eq!(walk.candidate(g, &data, &mut t, 1.), None);
+    }
+
+    #[cfg(feature = "vdb-hierarchy")]
+    #[test]
+    fn hierarchical_jumps_match_individual_brick_crossings() {
+        use super::super::import::mark_empty_nodes;
+        let [nx, ny, nz] = [17, 11, 9];
+        let count = nx * ny * nz;
+        let g = Grid {
+            half: Vec3::new(67.5, 43.5, 35.5),
+            pages_x: nx,
+            pages_y: ny,
+            stride: 1,
+            majorant: 2.,
+            bounds: count,
+        };
+        let mut flat = vec![0; (count * 2) as usize];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    if x == 8 || (y == 9 && z == 7) {
+                        flat[(count + x + nx * (y + ny * z)) as usize] = 2f32.to_bits();
+                    }
+                }
+            }
+        }
+        let mut packed = flat.clone();
+        let bounds = &mut packed[count as usize..];
+        mark_empty_nodes(bounds, [nx, ny, nz]);
+        assert_eq!(bounds[0], 0x8000_0007);
+        assert_eq!(bounds[8], 2f32.to_bits());
+        assert_eq!(bounds[16], 0x8000_0007);
+        for sign in [-1., 1.] {
+            for (dy, dz) in [
+                (0., 0.),
+                (1., 1.),
+                (-0.25, 0.125),
+                (0.671, -0.032),
+                (-0.37, -0.41),
+            ] {
+                for i in 0..100 {
+                    let start = Walk {
+                        x: Axis::new(if sign > 0. { 0. } else { 16.875 }, sign, nx),
+                        y: Axis::new(if dy < 0. { 10.875 } else { 0. }, dy, ny),
+                        z: Axis::new(if dz < 0. { 8.875 } else { 0. }, dz, nz),
+                        end: 16.875f32.min(10.875 / dy.abs()).min(8.875 / dz.abs()),
+                    };
+                    let run = |data: &[u32]| {
+                        let mut walk = Walk { ..start };
+                        let mut t = 0.;
+                        let result = walk.candidate(g, data, &mut t, i as f32 * 0.03125);
+                        result.map(|inv| (inv, t))
+                    };
+                    let a = run(&flat);
+                    let b = run(&packed);
+                    assert_eq!(a.is_some(), b.is_some());
+                    if let (Some((ai, at)), Some((bi, bt))) = (a, b) {
+                        assert_eq!(ai, bi);
+                        assert!((at - bt).abs() < 1e-4);
+                    }
+                }
+            }
+        }
     }
 }

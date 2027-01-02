@@ -153,7 +153,11 @@ volume uses one global extinction bound. For optically thick smoke, try
 the experimental per-brick bounds and empty-space skipping with
 `cargo oxide run --features vdb-bricks -- -i ../samples/vdb/cornellbox_smoke.usda --preview`.
 See [tracking benchmarks](reports/vdb-tracking.md) before enabling this build
-for other scenes.
+for other scenes. For widely separated, optically thick regions, try
+`--features vdb-hierarchy` in place of `--features vdb-bricks`. This
+[experimental hierarchy](reports/vdb-hierarchy.md) jumps across groups of
+empty bricks and costs extra work on compact plumes.
+
 Volume emission is discovered along paths and has no separate light sampler.
 
 Use one static Volume, zero-background float grids sharing an affine

@@ -220,7 +220,7 @@ mod tests {
             let mut skipped = 0;
             let mut halo = 0;
             for page in 0..grid.bounds {
-                let bound = f32::from_bits(data[(grid.bounds + page) as usize]);
+                let bound = f32::from_bits(data[(grid.bounds + page) as usize]).max(0.);
                 if bound == 0. {
                     skipped += 1;
                 }
