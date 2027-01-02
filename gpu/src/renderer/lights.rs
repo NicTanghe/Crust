@@ -156,7 +156,11 @@ impl LightNode {
         let wi = delta * (1. / d2.sqrt());
         let bound = (1. - self.radius * self.radius / d2).max(0.).sqrt();
         let emit = cos_difference(cos_difference(self.axis.dot(wi), self.cone), bound);
-        let receive = cos_difference(-side.dot(wi), bound);
+        let receive = if side == Vec3::ZERO {
+            1.
+        } else {
+            cos_difference(-side.dot(wi), bound)
+        };
         base * emit.max(0.) * receive.max(0.)
     }
 

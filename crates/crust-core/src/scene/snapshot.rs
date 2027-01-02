@@ -15,8 +15,57 @@ use moho::openusd::{
     usd::{PrimPredicate, Stage},
 };
 use std::path::Path;
+mod vdb;
+pub use crate::lux::blackbody_rgb;
+pub use vdb::{Field, Fire, VdbVolume};
+
+/// Affine rows map world coordinates to the box [-1,1]^3.
+/// Optical coefficients are per world unit, including density scale.
+pub struct HomogeneousFog {
+    pub rows: [[f32; 4]; 3],
+    pub sigma_s: [f32; 3],
+    pub sigma_t: [f32; 3],
+    pub g: f32,
+}
+
+fn export_fog(volumes: &[crate::volume::VolumeRegion]) -> Result<Option<HomogeneousFog>, String> {
+    let v = match volumes {
+        [] => return Ok(None),
+        [v] => v,
+        _ => return Err("GPU export supports only one fog region".into()),
+    };
+    if !v.is_homogeneous()
+        || v.emission != glam::Vec3A::ZERO
+        || v.mask != crate::ray::MASK_ALL
+        || v.light_class != crate::light::EVERY_CLASS
+    {
+        return Err("GPU fog requires a homogeneous, non-emitting region without linking or visibility overrides".into());
+    }
+    let sigma_t = v.sigma_s + v.sigma_a;
+    if !sigma_t.is_finite()
+        || v.sigma_s.min_element() < 0.
+        || v.sigma_a.min_element() < 0.
+        || !v.g.is_finite()
+        || !v.half_extent.is_finite()
+        || v.half_extent.min_element() <= 0.
+    {
+        return Err("Invalid fog coefficients or box size".into());
+    }
+    let rows = std::array::from_fn(|i| (v.world_to_local.row(i) / v.half_extent[i]).to_array());
+    if !rows.iter().flatten().all(|x| x.is_finite()) {
+        return Err("Invalid fog transform".into());
+    }
+    Ok((sigma_t.max_element() > 0.).then_some(HomogeneousFog {
+        rows,
+        sigma_s: v.sigma_s.to_array(),
+        sigma_t: sigma_t.to_array(),
+        g: v.g,
+    }))
+}
 
 pub struct SceneSnapshot {
+    pub vdb: Option<VdbVolume>,
+    pub fog: Option<HomogeneousFog>,
     pub camera: Pinhole,
     pub settings: RenderSettings,
     pub surfaces: Vec<Surface>,
@@ -109,7 +158,21 @@ pub fn from_usd(
         usd_import::Tweaks::default(),
         hydra::Destination::Snapshot,
     )? {
-        hydra::Imported::Snapshot(result) => Ok(result?),
+        hydra::Imported::Snapshot(result) => {
+            let scene = result?;
+            if scene.area_lights.is_empty()
+                && scene.background.is_none()
+                && !scene.vdb.as_ref().is_some_and(|v| v.fire.is_some())
+                && !scene.surfaces.iter().any(
+                    |s| matches!(&s.material, Shading::MaterialX(g) if !g.1.emission.is_empty()),
+                )
+            {
+                return Err(
+                    "A dome, area light, emissive surface or emissive volume is required".into(),
+                );
+            }
+            Ok(scene)
+        }
         hydra::Imported::Cpu(_) => unreachable!("snapshot destination"),
     }
 }
@@ -170,7 +233,8 @@ fn read_portal(
 pub(super) fn check_authored(
     stage: &Stage,
     index: &dyn moho::scene_index::SceneIndex,
-) -> Result<Vec<Portal>, String> {
+) -> Result<(Vec<Portal>, Option<VdbVolume>), String> {
+    let mut volume = None;
     let mut portals = Vec::new();
     let mut paths = Vec::new();
     stage
@@ -193,6 +257,25 @@ pub(super) fn check_authored(
             "" | "Scope" | "Xform" | "NodeGraph" | "Mesh" | "Sphere" | "Camera" | "Material"
             | "RenderSettings" | "RenderProduct" | "RenderVar" | "SphereLight" | "RectLight"
             | "PortalLight" => {}
+            "OpenVDBAsset" => {}
+            "Volume" => {
+                if hydra::commit::prune(index, &path).is_none() {
+                    if volume.is_some() {
+                        return Err("Only one OpenVDB volume is supported".into());
+                    }
+                    volume = Some(vdb::read(stage, index, &prim)?);
+                }
+            }
+            "Cube" => {
+                let ty = prim
+                    .attribute("primvars:crust:volume:type")
+                    .get::<Token>()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                if ty.as_str() != "homogeneous" {
+                    return Err(format!("{path}: GPU Cube support requires homogeneous fog"));
+                }
+            }
             "DomeLight" | "DomeLight_1" => {
                 if hydra::commit::prune(index, &path).is_none() {
                     for target in prim
@@ -305,7 +388,7 @@ pub(super) fn check_authored(
             }
         }
     }
-    Ok(portals)
+    Ok((portals, volume))
 }
 
 pub(super) fn capture(
@@ -314,11 +397,11 @@ pub(super) fn capture(
     lights: &LightList,
     settings: &RenderSettings,
     working: Space,
-    volumes: bool,
+    volumes: &[crate::volume::VolumeRegion],
     camera_path: Option<&str>,
 ) -> Result<SceneSnapshot, String> {
-    if volumes || working != Space::LIN_REC709 {
-        return Err("Static RGB export requires linear Rec.709 and no volumes".into());
+    if working != Space::LIN_REC709 {
+        return Err("Static RGB export requires linear Rec.709".into());
     }
     let path = camera_path.ok_or("A USD perspective camera is required")?;
     let (w, h) = settings.get_dimensions();
@@ -490,15 +573,9 @@ pub(super) fn capture(
             shape,
         });
     }
-    if area_lights.is_empty()
-        && background.is_none()
-        && !surfaces
-            .iter()
-            .any(|s| matches!(&s.material, Shading::MaterialX(g) if !g.1.emission.is_empty()))
-    {
-        return Err("A dome, area light or emissive MaterialX surface is required".into());
-    }
     Ok(SceneSnapshot {
+        vdb: None,
+        fog: export_fog(volumes)?,
         camera,
         settings: *settings,
         surfaces,

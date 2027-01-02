@@ -39,7 +39,7 @@ mode selection until the RGB renderer is working.
 | Work | Priority |
 |---|---|
 | OIIO metadata, duplicate and constant tiles, grey and grey-alpha storage | Implemented for compatible tiled textures |
-| RGB volume transport and OpenVDB density grids | Proposed next. Validate homogeneous fog and shadow transmittance against [the CPU scene](../samples/fog.usda), then import a single transformed density grid. |
+| RGB volume transport and OpenVDB density grids | One homogeneous fog box or one transformed OpenVDB volume, including smoke and emissive fire. |
 | Software virtual texturing, page tables and GPU page caches with eviction | Deferred. Probably little benefit for offline scenes that fit in VRAM. |
 | Demand-driven GPU texture streaming, asynchronous uploads and prefetching | Deferred for the same reason. Revisit when production scenes exceed VRAM. |
 | Out-of-core fallbacks using managed memory or sparse CUDA textures | Deferred. Benchmark capacity and final-frame time on an oversized scene first. |
@@ -87,7 +87,7 @@ shadow rays. Shadow rays stop at the first blocker before the sampled light.
 The standard Cornell scene uses a lat-long EXR dome. The renderer importance
 samples its bright regions and evaluates the sky on escaping rays.
 The renderer does not implement CPU path guiding, motion
-blur, volumes or arbitrary shader graphs. It uses a fixed
+blur, overlapping volumes or arbitrary shader graphs. It uses a fixed
 ray offset suited to unit-scale geometry. For lighting passes, PNG and preview share Reinhard
 tone mapping and sRGB encoding.
 
@@ -103,7 +103,60 @@ as light bounces off the ceiling and walls. Press **Esc** to close.
 
 The sample count and maximum depth come from USD. Use `--spp` to override
 the sample count. Current limits are 16,777,216 pixels, 1–4096 samples for
-a finite render and 1–32 surface bounces.
+a finite render and 1–32 path bounces, counting both surface and medium scattering.
+
+## Homogeneous fog
+
+From `gpu/`, render the existing [fog room](../samples/fog.usda) with
+
+```fish
+cargo oxide run -- -i ../samples/fog.usda --sampler sobolBn --spp 256 --preview -o target/fog.exr
+```
+
+Author one transformed USD Cube with `primvars:crust:volume:type = "homogeneous"`.
+The importer folds `densityScale` into RGB `sigmaS` and `sigmaA` per world unit.
+Positive `anisotropy` scatters forward. The GPU samples free flights and
+Henyey–Greenstein directions, combines light and phase sampling through MIS,
+and applies analytic Beer–Lambert attenuation to shadow rays. Pure absorption
+is deterministic. Splitting applies only at eligible diffuse surfaces.
+
+Geometry AOVs see through fog. Paths whose first interaction is in the medium
+contribute to beauty but neither first-surface diffuse nor specular passes.
+Homogeneous emission, volume linking and procedural smoke remain unsupported. See the [fog validation report](reports/homogeneous-fog.md).
+
+## OpenVDB smoke and fire
+
+Render the two static Cornell fixtures from `gpu/`. Keep the VDBs beside
+the USD files so that relative asset paths resolve.
+
+```fish
+cargo oxide run -- -i ../samples/vdb/cornellbox_smoke.usda --sampler sobolBn --spp 256 -o target/smoke.exr
+cargo oxide run -- -i ../samples/vdb/cornellbox_explosion.usda --sampler sobolBn --spp 256 -o target/explosion.exr
+```
+
+Add `--preview` for continuous refinement. Only regenerating the fixtures
+with `hython ../scripts/gen_vdb_fixtures.py` requires Houdini. The renderer
+uses the Rust reader `OpenVDB-rs` and resolves USD field relationships and
+grid names during import. A bare Volume with a density field defaults to
+unit isotropic scattering. For a direct material binding, follow the
+[explosion graph](../samples/vdb/cornellbox_explosion.usda). The supported
+MaterialX subset multiplies constant scattering and absorption vectors by
+the same density field and feeds an anisotropic VDF. The optional uniform
+EDF uses blackbody colour times a flame field and scalar gain. Crust bakes
+linear Rec.709 emission at voxel centers before filtering. The blackbody
+conversion uses Crust's unit-luminance approximation (1,000–15,000 K).
+
+CUDA samples trilinearly from occupied 8×8×8 bricks with a dense directory.
+Path segments use weighted delta tracking, shadow rays use ratio tracking,
+and emissive voxels contribute at tracking candidates. There is one global
+extinction bound per volume. Very sparse, high-contrast effects may be slow.
+Volume emission is discovered along paths and has no separate light sampler.
+
+Use one static Volume, zero-background float grids sharing an affine
+index transform, and a transform on the Volume. Independent field transforms,
+animation, arbitrary MaterialX graphs, overlapping volumes, and mixing a
+homogeneous box with a VDB are outside this subset. The packed grid must
+fit in GPU memory and use fewer than 2^32 words.
 
 ## CUDA profiling
 
@@ -276,7 +329,7 @@ layers over diffuse or metal. Diffuse models include EON, Oren–Nayar and
 Burley. GGX supports independent tangent and bitangent roughness.
 A combined reflection/transmission dielectric is supported for closed glass.
 Separate transmission-only lobes, thin walls,
-thin films, volumes, hair, sheen, subsurface and arbitrary
+thin films, surface-bound interior volumes, hair, sheen, subsurface and arbitrary
 primvar inputs are outside this subset.
 
 Choose one pass per run with `--aov`. Each can be previewed or saved as RGB PNG or EXR.
@@ -898,9 +951,14 @@ and roughness 0 and 0.4 respectively. Use `inputs:baseMetalness = 0`,
 
 The [Fresnel functions](src/renderer/fresnel.rs) use the angle to the sampled
 facet for GGX reflection. Dielectrics use exact unpolarized Fresnel from air.
-The diffuse base uses an approximate layer with entry and exit attenuation
-at the geometric normal. Each bounce samples one lobe with probability
-correction. Fractional metalness, fractional specular weight
+For a diffuse base under rough GGX, both entry and exit use the fraction
+of energy left after integrating reflection over the microfacets. Applying
+smooth-interface Fresnel here darkened the silhouettes of rough objects.
+The [offline fit](tools/fit_dielectric.py) approximates that directional
+reflectance without a texture lookup. It covers isotropic GGX with IOR
+1.05–2.5. Anisotropic layers use the larger alpha for this approximation.
+Smooth interfaces keep exact Fresnel. Each bounce samples one lobe with
+probability correction. Fractional metalness, fractional specular weight
 and internal scattering between layers are unsupported.
 
 ### Metal, glass and clearcoat

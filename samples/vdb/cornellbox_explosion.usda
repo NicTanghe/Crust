@@ -1,0 +1,301 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "Cornell box with OpenVDB explosion"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Camera "Cam"
+    {
+        float focalLength = 24
+        float focusDistance = 4.8
+        float horizontalAperture = 36
+        token projection = "perspective"
+        float verticalAperture = 36
+        double3 xformOp:translate = (0, 2, 4.8)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Materials"
+    {
+        def Material "white"
+        {
+            token outputs:surface.connect = </World/Materials/white/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.73, 0.73, 0.73)
+                float inputs:roughness = 0.9
+                token outputs:surface
+            }
+        }
+
+        def Material "red"
+        {
+            token outputs:surface.connect = </World/Materials/red/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.63, 0.065, 0.05)
+                float inputs:roughness = 0.9
+                token outputs:surface
+            }
+        }
+
+        def Material "green"
+        {
+            token outputs:surface.connect = </World/Materials/green/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.14, 0.45, 0.091)
+                float inputs:roughness = 0.9
+                token outputs:surface
+            }
+        }
+
+        def Material "Pyro"
+        {
+            token outputs:mtlx:volume.connect = </World/Materials/Pyro/Volume.outputs:out>
+
+            def Shader "Density"
+            {
+                uniform token info:id = "ND_geompropvalue_float"
+                string inputs:geomprop = "density"
+                float outputs:out
+            }
+
+            def Shader "Scatter"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1 = (0.8, 0.85, 0.9)
+                float inputs:in2.connect = </World/Materials/Pyro/Density.outputs:out>
+                float3 outputs:out
+            }
+
+            def Shader "Absorb"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1 = (2.8, 3.2, 3.6)
+                float inputs:in2.connect = </World/Materials/Pyro/Density.outputs:out>
+                float3 outputs:out
+            }
+
+            def Shader "Smoke"
+            {
+                uniform token info:id = "ND_anisotropic_vdf"
+                float3 inputs:absorption.connect = </World/Materials/Pyro/Absorb.outputs:out>
+                float inputs:anisotropy = 0.25
+                float3 inputs:scattering.connect = </World/Materials/Pyro/Scatter.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Kelvin"
+            {
+                uniform token info:id = "ND_geompropvalue_float"
+                string inputs:geomprop = "temperature"
+                float outputs:out
+            }
+
+            def Shader "Flame"
+            {
+                uniform token info:id = "ND_geompropvalue_float"
+                string inputs:geomprop = "flame"
+                float outputs:out
+            }
+
+            def Shader "Blackbody"
+            {
+                uniform token info:id = "ND_blackbody"
+                float inputs:temperature.connect = </World/Materials/Pyro/Kelvin.outputs:out>
+                color3f outputs:out
+            }
+
+            def Shader "Intensity"
+            {
+                uniform token info:id = "ND_multiply_float"
+                float inputs:in1.connect = </World/Materials/Pyro/Flame.outputs:out>
+                float inputs:in2 = 12
+                float outputs:out
+            }
+
+            def Shader "Glow"
+            {
+                uniform token info:id = "ND_multiply_color3FA"
+                color3f inputs:in1.connect = </World/Materials/Pyro/Blackbody.outputs:out>
+                float inputs:in2.connect = </World/Materials/Pyro/Intensity.outputs:out>
+                color3f outputs:out
+            }
+
+            def Shader "Emission"
+            {
+                uniform token info:id = "ND_uniform_edf"
+                color3f inputs:color.connect = </World/Materials/Pyro/Glow.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Volume"
+            {
+                uniform token info:id = "ND_volume"
+                token inputs:edf.connect = </World/Materials/Pyro/Emission.outputs:out>
+                token inputs:vdf.connect = </World/Materials/Pyro/Smoke.outputs:out>
+                token outputs:out
+            }
+        }
+    }
+
+    def Xform "Box"
+    {
+        def Mesh "floor" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform bool doubleSided = 1
+            float3[] extent = [(-2, 0, -2), (2, 0, 2)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Materials/white>
+            point3f[] points = [(-2, 0, -2), (2, 0, -2), (2, 0, 2), (-2, 0, 2)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "ceiling" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform bool doubleSided = 1
+            float3[] extent = [(-2, 4, -2), (2, 4, 2)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Materials/white>
+            point3f[] points = [(-2, 4, -2), (2, 4, -2), (2, 4, 2), (-2, 4, 2)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "back_wall" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform bool doubleSided = 1
+            float3[] extent = [(-2, 0, -2), (2, 4, -2)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Materials/white>
+            point3f[] points = [(-2, 0, -2), (2, 0, -2), (2, 4, -2), (-2, 4, -2)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "left_wall" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform bool doubleSided = 1
+            float3[] extent = [(-2, 0, -2), (-2, 4, 2)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Materials/red>
+            point3f[] points = [(-2, 0, -2), (-2, 0, 2), (-2, 4, 2), (-2, 4, -2)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "right_wall" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform bool doubleSided = 1
+            float3[] extent = [(2, 0, -2), (2, 4, 2)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Materials/green>
+            point3f[] points = [(2, 0, -2), (2, 0, 2), (2, 4, 2), (2, 4, -2)]
+            uniform token subdivisionScheme = "none"
+        }
+    }
+
+    def Xform "Contents"
+    {
+        def Sphere "big_sphere" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/white>
+            double radius = 0.7
+            double3 xformOp:translate = (-0.9, 0.7, -0.6)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Sphere "small_sphere" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/white>
+            double radius = 0.5
+            double3 xformOp:translate = (0.9, 0.5, 0.3)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+
+    def RectLight "CeilingLight"
+    {
+        float inputs:height = 1.6
+        float inputs:intensity = 1
+        float inputs:width = 1.6
+        float xformOp:rotateX = -90
+        double3 xformOp:translate = (0, 3.98, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Volume "Pyro" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        float3[] extent = [(-2, -2, -2), (2, 2, 2)]
+        custom rel field:density = </World/Pyro/density>
+        custom rel field:flame = </World/Pyro/flame>
+        custom rel field:temperature = </World/Pyro/temperature>
+        rel material:binding = </World/Materials/Pyro>
+        double3 xformOp:translate = (0, 2, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def OpenVDBAsset "density"
+        {
+            token fieldDataType = "float"
+            token fieldName = "density"
+            asset filePath = @./explosion.vdb@
+        }
+
+        def OpenVDBAsset "temperature"
+        {
+            token fieldDataType = "float"
+            token fieldName = "temperature"
+            asset filePath = @./explosion.vdb@
+        }
+
+        def OpenVDBAsset "flame"
+        {
+            token fieldDataType = "float"
+            token fieldName = "flame"
+            asset filePath = @./explosion.vdb@
+        }
+    }
+}
+
+def Scope "Render"
+{
+    def RenderSettings "settings"
+    {
+        rel camera = </World/Cam>
+        int crust:frame = 0
+        int crust:maxDepth = 8
+        int crust:minSamplesPerPixel = 16
+        int crust:samplesPerPixel = 64
+        float crust:varianceThreshold = 0.05
+        int2 resolution = (512, 512)
+    }
+}

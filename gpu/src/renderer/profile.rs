@@ -245,6 +245,7 @@ mod tests {
         let render = |profile: &Profile| -> Result<Vec<_>> {
             let mut image = Vec::new();
             render_configured(
+                &scene.voxels,
                 s,
                 &scene.objects,
                 &scene.sky,

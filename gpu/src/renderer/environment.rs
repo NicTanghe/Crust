@@ -169,7 +169,7 @@ impl Sky<'_> {
         for portal in lights.portals {
             let delta = portal.p + (portal.u + portal.v) * 0.5 - p;
             let extent = 0.5 * (side.dot(portal.u).abs() + side.dot(portal.v).abs());
-            if delta.dot(side) + extent <= 0. {
+            if side != Vec3::ZERO && delta.dot(side) + extent <= 0. {
                 continue;
             }
             reachable = true;

@@ -137,6 +137,10 @@ pub(in crate::renderer) fn trace_with(
     seed: &mut u32,
     accept: impl Fn(u32, Vec3, f32, Vec3, &mut u32) -> bool,
 ) -> u32 {
+    // A standalone VDB needs no surface BVH.
+    if nodes.is_empty() {
+        return u32::MAX;
+    }
     let original_max = ray.t_max;
     let initial_seed = *seed;
     let d = ray.direction;

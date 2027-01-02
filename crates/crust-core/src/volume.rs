@@ -162,9 +162,9 @@ fn grid_trilinear(u: Vec3A, nx: usize, ny: usize, nz: usize, data: &[f32]) -> f3
 /// An oriented box of participating medium in the scene.
 pub struct VolumeRegion {
     /// Maps world points into the local box frame.
-    world_to_local: Mat4,
+    pub(crate) world_to_local: Mat4,
     /// Local box is `[-half, +half]^3` per axis (a USD Cube's `size/2`).
-    half_extent: Vec3A,
+    pub(crate) half_extent: Vec3A,
     /// Conservative world-space AABB of the 8 transformed corners.
     world_aabb: AABB,
     /// Per-channel scattering coefficient at density 1 (densityScale folded in).

@@ -11,6 +11,7 @@ pub(crate) enum Builder {
     Unmerged,
 }
 
+#[derive(Default)]
 pub(crate) struct Tree {
     pub nodes: Vec<Node>,
     pub blocks: Vec<Block>,
@@ -358,8 +359,11 @@ fn binary(tree: &mut Vec<Binary>, items: &mut [Surface], id: usize, depth: u32, 
 }
 
 pub(in crate::renderer) fn build(input: &[Surface], mode: Builder) -> Result<Tree> {
-    if input.is_empty() || input.len() > i32::MAX as usize {
-        return Err("BVH requires 1..=2147483647 primitives".into());
+    if input.is_empty() {
+        return Ok(Tree::default());
+    }
+    if input.len() > i32::MAX as usize {
+        return Err("BVH supports at most 2147483647 primitives".into());
     }
     for s in input {
         // Leave headroom for point sums, sphere extents and frame padding.

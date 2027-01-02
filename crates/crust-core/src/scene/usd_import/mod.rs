@@ -137,13 +137,13 @@ pub(super) fn import(
     if let Some(wrap) = tweaks.wrap {
         standard = wrap(standard);
     }
-    let portals = if destination == hydra::Destination::Snapshot {
+    let (portals, vdb) = if destination == hydra::Destination::Snapshot {
         match super::snapshot::check_authored(&stage, standard.as_ref()) {
             Ok(p) => p,
             Err(reason) => return Ok(hydra::Imported::Snapshot(Err(reason))),
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let facts = stage_facts::StageFacts::new(&stage);
     // What `crust render` stamps beside the image: the stage's, not the
@@ -176,10 +176,16 @@ pub(super) fn import(
         valid,
         destination,
     )?;
-    if let hydra::Imported::Snapshot(Ok(snapshot)) = &mut result
-        && snapshot.background.is_some()
-    {
-        snapshot.portals = portals;
+    if let hydra::Imported::Snapshot(Ok(snapshot)) = &mut result {
+        if snapshot.background.is_some() {
+            snapshot.portals = portals;
+        }
+        if snapshot.fog.is_some() && vdb.is_some() {
+            return Ok(hydra::Imported::Snapshot(Err(
+                "Cannot combine homogeneous fog and OpenVDB yet".into(),
+            )));
+        }
+        snapshot.vdb = vdb;
     }
     if let hydra::Imported::Cpu(scene) = &mut result {
         scene.source.layer_stack = layer_stack;

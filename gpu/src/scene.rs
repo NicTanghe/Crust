@@ -66,6 +66,7 @@ impl std::ops::DerefMut for Fixture {
 }
 
 pub struct Scene {
+    pub voxels: Vec<u32>,
     pub adaptive: crate::renderer::adaptive::Policy,
     pub settings: Settings,
     pub objects: Vec<Surface>,
@@ -96,9 +97,7 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
         || !(1..=4096).contains(&samples)
         || !(1..=32).contains(&depth)
     {
-        return Err(
-            "GPU limits: 1..16777216 pixels, 1..4096 samples, 1..32 surface bounces".into(),
-        );
+        return Err("GPU limits: 1..16777216 pixels, 1..4096 samples, 1..32 path bounces".into());
     }
     let mut objects = Vec::new();
     for surface in scene.surfaces {
@@ -152,7 +151,7 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
             }
         }
     }
-    if objects.is_empty() {
+    if objects.is_empty() && scene.vdb.is_none() && scene.fog.is_none() {
         return Err("No renderable geometry in USD scene".into());
     }
     // A one-texel white map also represents an untextured dome.
@@ -206,12 +205,22 @@ pub fn load_full(path: &Path, size: u32) -> Result<Scene> {
     }
     atlas.register_emitters(&objects, &mut lights)?;
     let cam = scene.camera;
+    let (fog, voxels) = if let Some(v) = scene.vdb {
+        crate::renderer::volume::Fog::from_vdb(v)?
+    } else {
+        (
+            crate::renderer::volume::Fog::from_snapshot(scene.fog),
+            Vec::new(),
+        )
+    };
     Ok(Scene {
+        voxels,
         adaptive: crate::renderer::adaptive::Policy {
             min: scene.settings.min_samples_per_pixel(),
             threshold: scene.settings.variance_threshold(),
         },
         settings: Settings {
+            fog,
             sampling: crate::renderer::MIS,
             rr: crate::renderer::roulette::default_mode(depth),
             rr_depth: crate::renderer::roulette::DEFAULT_DEPTH,

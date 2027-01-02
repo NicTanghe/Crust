@@ -676,7 +676,7 @@ pub(in crate::scene) fn build_scene(
             &ctx.lights,
             &settings,
             working,
-            !ctx.volumes.is_empty(),
+            &ctx.volumes,
             camera_path.as_deref(),
         )));
     }

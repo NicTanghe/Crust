@@ -31,6 +31,7 @@ pub(crate) mod sampler;
 mod split;
 mod transport;
 mod tuning;
+pub(crate) mod volume;
 pub(crate) use split::MAX_SPLIT;
 use split::{Branches, Pending};
 #[cfg(test)]
@@ -43,6 +44,7 @@ use tuning::Kernel;
 pub(crate) use tuning::Mode as MtlxMode;
 
 struct World<'a> {
+    voxels: &'a [u32],
     nodes: &'a [Node],
     blocks: &'a [Block],
 }
@@ -246,6 +248,7 @@ mod kernels {
         nodes: &[Node],
         sky: &[Vec3],
         aliases: &[Alias],
+        voxels: &[u32],
         areas: &[Light],
         light_nodes: &[LightNode],
         portals: &[Portal],
@@ -293,7 +296,11 @@ mod kernels {
                     materials,
                     material_ids,
                     Maps::default(),
-                    &World { nodes, blocks },
+                    &World {
+                        nodes,
+                        blocks,
+                        voxels,
+                    },
                     Sky {
                         pixels: sky,
                         table: aliases,
@@ -328,6 +335,7 @@ mod kernels {
         nodes: &[Node],
         sky: &[Vec3],
         aliases: &[Alias],
+        voxels: &[u32],
         areas: &[Light],
         light_nodes: &[LightNode],
         portals: &[Portal],
@@ -352,6 +360,7 @@ mod kernels {
             nodes,
             sky,
             aliases,
+            voxels,
             areas,
             light_nodes,
             portals,
@@ -382,6 +391,7 @@ mod kernels {
         nodes: &[Node],
         sky: &[Vec3],
         aliases: &[Alias],
+        voxels: &[u32],
         areas: &[Light],
         light_nodes: &[LightNode],
         portals: &[Portal],
@@ -417,6 +427,7 @@ mod kernels {
             nodes,
             sky,
             aliases,
+            voxels,
             areas,
             light_nodes,
             portals,
@@ -455,6 +466,7 @@ mod kernels {
         nodes: &[Node],
         sky: &[Vec3],
         aliases: &[Alias],
+        voxels: &[u32],
         areas: &[Light],
         light_nodes: &[LightNode],
         portals: &[Portal],
@@ -490,6 +502,7 @@ mod kernels {
             nodes,
             sky,
             aliases,
+            voxels,
             areas,
             light_nodes,
             portals,
@@ -528,6 +541,7 @@ mod kernels {
         nodes: &[Node],
         sky: &[Vec3],
         aliases: &[Alias],
+        voxels: &[u32],
         areas: &[Light],
         light_nodes: &[LightNode],
         portals: &[Portal],
@@ -575,6 +589,7 @@ mod kernels {
             nodes,
             sky,
             aliases,
+            voxels,
             areas,
             light_nodes,
             portals,
@@ -615,6 +630,7 @@ fn trace_jobs<const ANALYTIC: bool, const SLOTS: usize>(
     nodes: &[Node],
     sky: &[Vec3],
     aliases: &[Alias],
+    voxels: &[u32],
     areas: &[Light],
     light_nodes: &[LightNode],
     portals: &[Portal],
@@ -686,7 +702,11 @@ fn trace_jobs<const ANALYTIC: bool, const SLOTS: usize>(
                 materials,
                 material_ids,
                 maps,
-                &World { nodes, blocks },
+                &World {
+                    nodes,
+                    blocks,
+                    voxels,
+                },
                 Sky {
                     pixels: sky,
                     table: aliases,
@@ -774,6 +794,7 @@ fn render_lit(
     mut frame: impl FnMut(&[Sum], u64) -> Result<bool>,
 ) -> Result<()> {
     render_configured(
+        &[],
         s,
         objects,
         sky,
@@ -790,6 +811,7 @@ fn render_lit(
 }
 
 fn render_configured(
+    voxels: &[u32],
     mut s: Settings,
     objects: &[Surface],
     sky: &[Vec3],
@@ -846,6 +868,7 @@ fn render_configured(
     let portals = profile.upload(&stream, portals)?;
     let aliases = profile.upload(&stream, &host_aliases)?;
     drop(host_aliases);
+    let volume_data = profile.upload(&stream, voxels)?;
     let environment = profile.upload(&stream, sky)?;
     let start = std::time::Instant::now();
     let tree = bvh::build(objects, builder)?;
@@ -956,6 +979,7 @@ fn render_configured(
                 + areas.num_bytes()
                 + light_nodes.num_bytes()
                 + portals.num_bytes()
+                + volume_data.num_bytes()
                 + aliases.num_bytes()
                 + environment.num_bytes()
                 + nodes.num_bytes()
@@ -982,6 +1006,7 @@ fn render_configured(
                 &nodes,
                 &environment,
                 &aliases,
+                &volume_data,
                 &areas,
                 &light_nodes,
                 &portals,
@@ -1137,6 +1162,7 @@ fn render_configured(
                                     &nodes,
                                     &environment,
                                     &aliases,
+                                    &volume_data,
                                     &areas,
                                     &light_nodes,
                                     &portals,
@@ -1161,6 +1187,7 @@ fn render_configured(
                                 &nodes,
                                 &environment,
                                 &aliases,
+                                &volume_data,
                                 &areas,
                                 &light_nodes,
                                 &portals,
@@ -1220,6 +1247,7 @@ fn render_configured(
                             &nodes,
                             &environment,
                             &aliases,
+                            &volume_data,
                             &areas,
                             &light_nodes,
                             &portals,
@@ -1440,6 +1468,7 @@ pub fn run(
     let output = output.map(output::Output::parse).transpose()?;
     let t = profile.stamp();
     let crate::scene::Scene {
+        voxels,
         settings: mut s,
         adaptive: defaults,
         objects: geometry,
@@ -1507,7 +1536,7 @@ pub fn run(
         s.samples = count;
     }
     println!(
-        "CUDA | {} | {} x {} | {} spp | {} surface bounces | path guiding off",
+        "CUDA | {} | {} x {} | {} spp | {} path bounces | path guiding off",
         path.display(),
         s.width,
         s.height,
@@ -1531,6 +1560,7 @@ pub fn run(
         None
     };
     render_configured(
+        &voxels,
         s,
         &geometry,
         &sky,
@@ -1782,6 +1812,7 @@ mod tests {
         let ray = Ray::new(Vec3::ZERO, -Vec3::Z, EPS, 2.);
         let tree = bvh::build(&[blocker], Builder::Msah).unwrap();
         let world = World {
+            voxels: &[],
             nodes: &tree.nodes,
             blocks: &tree.blocks,
         };
@@ -2039,6 +2070,67 @@ mod reflection_tests {
                 },
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_rough_white_sphere_keeps_its_grazing_brightness() -> Result<()> {
+        let (mut s, _, _) =
+            crate::scene::load(std::path::Path::new("../samples/cornellbox_fresnel.usda"))?;
+        let white = Vec3::new(1., 1., 1.);
+        let sphere = Surface {
+            a: Vec3::ZERO,
+            b: Vec3::ZERO,
+            c: Vec3::ZERO,
+            radius: 1.,
+            material: Material {
+                kind: material::DIELECTRIC,
+                color: white,
+                ior: 1.5,
+                alpha: 0.81,
+                f82: Vec3::ZERO,
+                diffuse_roughness: 0.,
+            },
+        };
+        s.width = 128;
+        s.height = 128;
+        s.samples = 128;
+        s.depth = 2;
+        s.eye = Vec3::Z * 2.4;
+        s.forward = -Vec3::Z;
+        s.lower_left = Vec3::new(-0.5, -0.5, -1.);
+        s.horizontal = Vec3::X;
+        s.vertical = Vec3::Y;
+        s.near = 0.01;
+        s.far = 20.;
+        s.source.radius = -1.;
+        s.sky_width = 1;
+        s.sky_height = 1;
+        s.sky_emission = white;
+        render_frames(s, &[sphere], &[white], Builder::Msah, false, |sums, n| {
+            // Projected sphere radius is 58.67 pixels. Keep the outer
+            // annulus fully inside the silhouette to exclude sky samples.
+            let mean = |lo: f32, hi: f32| {
+                let mut total = 0.;
+                let mut count = 0;
+                for (i, p) in sums.iter().enumerate() {
+                    let x = (i % 128) as f32 - 63.5;
+                    let y = (i / 128) as f32 - 63.5;
+                    if (lo * lo..hi * hi).contains(&(x * x + y * y)) {
+                        total += p.r;
+                        count += 1;
+                    }
+                }
+                total / (count as f64 * n as f64)
+            };
+            let center = mean(0., 20.);
+            let rim = mean(56., 57.9);
+            assert!(
+                center > 0.9 && (rim - center).abs() < 0.035,
+                "center={center}, rim={rim}"
+            );
+            Ok(false)
+        })?;
         Ok(())
     }
 

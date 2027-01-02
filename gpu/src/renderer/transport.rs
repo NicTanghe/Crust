@@ -12,6 +12,7 @@ use crate::{ray::Ray, vec3::Vec3};
 #[repr(C)]
 #[derive(Clone, Copy, cuda_core::DeviceCopy)]
 pub(crate) struct Settings {
+    pub fog: super::volume::Fog,
     pub sampling: u32,
     pub rr: u32,
     pub rr_depth: u32,
@@ -286,11 +287,30 @@ impl Lobe {
     }
 }
 
+// A zero side marks a full-sphere medium vertex, including light-tree
+// selection and the competing PDF replayed at a subsequent emitter hit.
+trait Response: Copy {
+    fn response(self, wi: Vec3, weight: Vec3) -> (Vec3, f32);
+}
+impl Response for Lobe {
+    #[inline]
+    fn response(self, wi: Vec3, weight: Vec3) -> (Vec3, f32) {
+        self.eval(wi, weight)
+    }
+}
+impl Response for super::volume::Phase {
+    #[inline]
+    fn response(self, wi: Vec3, weight: Vec3) -> (Vec3, f32) {
+        let pdf = self.pdf(wi);
+        (weight * pdf, pdf)
+    }
+}
+
 #[inline]
 fn illumination<const ANALYTIC: bool>(
     p: Vec3,
     side: Vec3,
-    lobe: Lobe,
+    lobe: impl Response,
     weight: Vec3,
     settings: Settings,
     lights: Lights,
@@ -305,7 +325,7 @@ fn illumination<const ANALYTIC: bool>(
     if !sky.table.is_empty() || !lights.portals.is_empty() {
         let q = sky.map_probability(lights, p, side);
         let wi = sky.sample(settings, lights, p, q, seq, domain, seed);
-        if side.dot(wi) > 0. {
+        if side == Vec3::ZERO || side.dot(wi) > 0. {
             let ray = Ray::new(p, wi, EPS, f32::INFINITY);
             let radiance = sky.radiance(settings, wi);
             let density = sky.pdf(settings, lights, ray, q, radiance);
@@ -313,13 +333,18 @@ fn illumination<const ANALYTIC: bool>(
                 && lights.hit(ray, u32::MAX, true).0 == u32::MAX
                 && !visibility.blocked::<ANALYTIC>(ray, seed)
             {
-                let (f, bsdf) = lobe.eval(wi, weight);
+                let (f, bsdf) = lobe.response(wi, weight);
                 let w = if settings.sampling == MIS {
                     power(density, bsdf_samples * bsdf)
                 } else {
                     1.
                 };
-                total = product(radiance, f) * (w / density);
+                total = settings.fog.shadow(
+                    visibility.world.voxels,
+                    ray,
+                    product(radiance, f) * (w / density),
+                    seed,
+                );
             }
         }
     }
@@ -366,14 +391,14 @@ fn illumination<const ANALYTIC: bool>(
         }
         (wi, d)
     };
-    if side.dot(wi) <= 0. {
+    if side != Vec3::ZERO && side.dot(wi) <= 0. {
         return total;
     }
     let light = light_pdf(s, p, wi, d, pmf);
     if light <= 0. {
         return total;
     }
-    let (f, bsdf) = lobe.eval(wi, weight);
+    let (f, bsdf) = lobe.response(wi, weight);
     let shadow = Ray::new(p, wi, EPS, d - EPS);
     if f == Vec3::ZERO
         || lights.hit(shadow, id, true).0 != u32::MAX
@@ -406,7 +431,13 @@ fn illumination<const ANALYTIC: bool>(
             .maps
             .emitted(s.kind, point, outward, -wi, diameter)
     };
-    total + product(radiance, f) * (w / light)
+    total
+        + settings.fog.shadow(
+            visibility.world.voxels,
+            Ray::new(p, wi, 0., d),
+            product(radiance, f) * (w / light),
+            seed,
+        )
 }
 
 #[inline(always)]
@@ -493,6 +524,82 @@ pub(super) fn sample<const ANALYTIC: bool, const SLOTS: usize>(
         let data_pass = s.aov >= 1 && s.aov <= 3;
         let primary_light = depth == 0 && (data_pass || s.aov == 4 || s.aov == 5);
         let (source, leaf, light_t) = lights.hit(ray, u32::MAX, false);
+        if s.fog.enabled != 0 && !data_pass {
+            let segment = Ray {
+                t_max: light_t,
+                ..ray
+            };
+            let event = if world.voxels.is_empty() {
+                s.fog.flight(segment, &mut weight, seed)
+            } else {
+                let mut glow = Vec3::ZERO;
+                let collision =
+                    s.fog
+                        .track::<false>(world.voxels, segment, &mut weight, seed, &mut glow);
+                if !primary_light {
+                    result.beauty = result.beauty + glow;
+                    if depth <= 1 {
+                        result.direct = result.direct + glow;
+                    }
+                }
+                collision
+            };
+            if weight == Vec3::ZERO {
+                break;
+            }
+            if let Some(t) = event {
+                if depth == s.depth || (depth == 0 && (s.aov == 4 || s.aov == 5)) {
+                    break;
+                }
+                diameter += spread * t;
+                spread = 1.;
+                let p = ray.at(t);
+                let phase = super::volume::Phase {
+                    incoming: ray.direction,
+                    g: s.fog.g,
+                };
+                let domain = 1 + depth * 5;
+                compete = s.sampling != BSDF
+                    && (!lights.areas.is_empty()
+                        || !lights.portals.is_empty()
+                        || !sky.table.is_empty());
+                if compete {
+                    let shadow = Visibility {
+                        diameter,
+                        spread,
+                        ..visibility
+                    };
+                    let direct = illumination::<ANALYTIC>(
+                        p,
+                        Vec3::ZERO,
+                        phase,
+                        weight,
+                        s,
+                        lights,
+                        sky,
+                        shadow,
+                        1.,
+                        seq,
+                        domain,
+                        seed,
+                    );
+                    result.beauty = result.beauty + direct;
+                    if depth == 0 {
+                        result.direct = result.direct + direct;
+                    }
+                }
+                let (u, v) = seq.pair(domain + 4, seed);
+                let out = phase.sample(u, v);
+                previous_pdf = if compete && s.sampling == MIS {
+                    phase.pdf(out)
+                } else {
+                    0.
+                };
+                previous_side = Vec3::ZERO;
+                ray = Ray::new(p, out, 0., f32::INFINITY);
+                continue;
+            }
+        }
         let kind = if id == u32::MAX {
             0
         } else {

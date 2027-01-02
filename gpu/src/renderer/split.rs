@@ -328,6 +328,7 @@ mod tests {
                     peak
                 };
                 render_configured(
+                    &scene.voxels,
                     s,
                     &scene.objects,
                     &scene.sky,

@@ -108,7 +108,7 @@ impl Material {
         let cos_v = view.dot(n);
         let mut probability = 1.;
         if self.kind == DIELECTRIC {
-            let fv = fresnel::dielectric(cos_v, self.ior);
+            let fv = fresnel::layer(cos_v, self.ior, self.alpha);
             // Facet Fresnel can differ from macro Fresnel. Retain support
             // for both lobes, including views near grazing incidence.
             probability = if self.alpha > 0. && self.ior != 1. {
@@ -185,7 +185,11 @@ impl Material {
 
     #[inline]
     pub(super) fn escape(self, cosine: f32) -> f32 {
-        fresnel::escape(cosine, self.ior)
+        if self.ior == 0. {
+            1.
+        } else {
+            1. - fresnel::layer(cosine, self.ior, self.alpha)
+        }
     }
 
     #[inline]

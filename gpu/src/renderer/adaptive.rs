@@ -192,6 +192,7 @@ mod tests {
             s.split = split;
             let mut reference = Vec::new();
             render_configured(
+                &scene.voxels,
                 s,
                 &scene.objects,
                 &scene.sky,
@@ -210,6 +211,7 @@ mod tests {
             )?;
             let mut frames = vec![];
             render_configured(
+                &scene.voxels,
                 s,
                 &scene.objects,
                 &scene.sky,
@@ -250,6 +252,7 @@ mod tests {
         s.height = 1;
         s.far = 0.01;
         render_configured(
+            &scene.voxels,
             s,
             &scene.objects,
             &scene.sky,

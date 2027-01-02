@@ -228,6 +228,7 @@ impl Maps<'_> {
         self.evaluate(chart, &mut slots, hit, view, geom, t, u, v, footprint);
         let mut id = chart.root;
         let mut coat = 0.;
+        let mut coat_alpha = 0.;
         let read = |node: Node, slots: &Slots<N>| {
             let mut p = chart.read(self.values, node.offset, u, v);
             if chart.count > 0 {
@@ -270,6 +271,7 @@ impl Maps<'_> {
                         Scatter::Diffuse(w) => {
                             weight = w;
                             coat = p.ior;
+                            coat_alpha = interface.alpha;
                         }
                         Scatter::Specular { frame, weight: w } => {
                             *material = interface;
@@ -304,18 +306,21 @@ impl Maps<'_> {
                 continue;
             }
             *n = p.normal;
+            // The diffuse lobe keeps its own roughness. Its exit
+            // attenuation uses the same interface as the entry event.
+            let diffuse = matches!(
+                node.kind,
+                MATTE | super::material::OREN | super::material::BURLEY
+            );
             *material = Material {
                 kind: node.kind,
                 color: p.color,
-                alpha: p.alpha.max(p.alpha_y),
-                ior: if node.kind == MATTE
-                    || node.kind == super::material::OREN
-                    || node.kind == super::material::BURLEY
-                {
-                    coat
+                alpha: if diffuse {
+                    coat_alpha
                 } else {
-                    p.ior
+                    p.alpha.max(p.alpha_y)
                 },
+                ior: if diffuse { coat } else { p.ior },
                 f82: p.f82,
                 diffuse_roughness: p.alpha,
             };
